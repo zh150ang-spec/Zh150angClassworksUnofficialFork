@@ -63,46 +63,9 @@ export const formatError = (message, code = 'UNKNOWN_ERROR', options = {}) => {
   }
 }
 
-const DEFAULT_RETRY_ATTEMPTS = 2
-const RETRY_DELAY_BASE = 100
-
-/**
- * 有限次重试。
- *
- * 修复点：此前循环耗尽后隐式返回 undefined，调用方把 undefined 一律折叠成 NOT_FOUND，
- * 于是「服务器拒绝（401/403/400）」被显示成「数据不存在」，甚至会触发默认配置回退。
- * 现在：**返回最后一次的错误对象（保留原错误码）**，并且只对 retryable 的失败重试
- * （NOT_FOUND 等确定性结果不再重复请求 3 次）。
- */
-async function retryOperation(operation, maxRetries = DEFAULT_RETRY_ATTEMPTS) {
-  let lastResult
-  for (let attempt = 0; attempt <= maxRetries; attempt++) {
-    try {
-      const result = await operation()
-      if (result && result.success !== false) {
-        return result
-      }
-      lastResult = result
-      // 传输层（axios 拦截器）已经按预算重试过并明确标记 retryExhausted 时，这里不再重试，
-      // 否则一次 15s 超时会被外层再放大 3 倍（最坏约 45s）。持久重试交给离线队列。
-      const canRetry =
-        attempt < maxRetries &&
-        result?.error?.retryable === true &&
-        result?.error?.retryExhausted !== true
-      if (!canRetry) {
-        return result ?? formatError('操作失败', 'RETRY_EXHAUSTED')
-      }
-      await new Promise((resolve) => setTimeout(resolve, RETRY_DELAY_BASE * (attempt + 1)))
-    } catch (error) {
-      if (attempt < maxRetries) {
-        await new Promise((resolve) => setTimeout(resolve, RETRY_DELAY_BASE * (attempt + 1)))
-      } else {
-        throw error
-      }
-    }
-  }
-  return lastResult ?? formatError('操作失败', 'RETRY_EXHAUSTED')
-}
+// 重试只保留一层：axios 响应拦截器（netRetryPolicy 的有界预算）。
+// 这里原来还有一层 retryOperation，两者相乘后单次请求的最坏耗时无法计算；
+// 且该层只对 retryable 且未 retryExhausted 的结果重试，实际上永远不触发，已删除。
 
 let _isReadOnly = false
 
@@ -318,28 +281,13 @@ export default {
   loadData: async (key) => {
     const provider = getSetting('server.provider')
 
-    // 严格模式：仅本地
-    if (provider === 'local') {
-      try {
-        const result = await kvLocalProvider.loadData(key)
-        if (result && result.success !== false) {
-          return result
-        }
-        // 本地存储对「缺失」是权威的：保留 provider 的 NOT_FOUND（确证缺失），
-        // 否则上层（useConfigDefaults）无法区分「键不存在」与「读取故障」。
-        return result ?? formatError('本地数据不存在', 'DATA_NOT_FOUND')
-      } catch (error) {
-        return formatError('本地数据加载失败: ' + error.message, 'LOCAL_LOAD_ERROR')
-      }
-    }
-
     // 严格模式：仅云端（不访问本地）
     if (provider === 'kv-server' || provider === 'classworkscloud') {
       if (!networkStatus.isOnline()) {
         return formatError('网络不可用', 'NETWORK_OFFLINE')
       }
       try {
-        const result = await retryOperation(() => kvServerProvider.loadData(key))
+        const result = await kvServerProvider.loadData(key)
         if (result && result.success !== false) {
           networkStatus.noteRequestSuccess()
           return result
@@ -358,7 +306,7 @@ export default {
         try {
           const [localResult, serverResult] = await Promise.all([
             kvLocalProvider.loadData(key).catch(() => null),
-            retryOperation(() => kvServerProvider.loadData(key)),
+            kvServerProvider.loadData(key),
           ])
 
           const localOk = localResult && localResult.success !== false
@@ -438,19 +386,6 @@ export default {
 
   saveData: async (key, data) => {
     const provider = getSetting('server.provider')
-
-    // 严格模式：仅本地
-    if (provider === 'local') {
-      try {
-        const result = await kvLocalProvider.saveData(key, data)
-        if (result && result.success !== false) {
-          return { success: true, source: 'local' }
-        }
-        return formatError('本地保存失败', 'LOCAL_SAVE_ERROR')
-      } catch (error) {
-        return formatError('本地保存失败: ' + error.message, 'LOCAL_SAVE_ERROR')
-      }
-    }
 
     // 严格模式：仅云端（不访问本地）
     if (provider === 'kv-server' || provider === 'classworkscloud') {
@@ -850,17 +785,4 @@ export default {
   async loadStorageInfo() {
     return kvLocalProvider.getStorageInfo()
   },
-}
-
-export const ErrorCodes = {
-  NOT_FOUND: '数据不存在',
-  NETWORK_ERROR: '网络连接失败',
-  SERVER_ERROR: '服务器错误',
-  SAVE_ERROR: '保存失败',
-  CONFIG_ERROR: '配置错误',
-  PERMISSION_DENIED: '无权限访问',
-  UNAUTHORIZED: '认证失败',
-  CLOUD_URL_ERROR: '云端地址获取失败',
-  SYNC_ERROR: '同步错误',
-  UNKNOWN_ERROR: '未知错误',
 }

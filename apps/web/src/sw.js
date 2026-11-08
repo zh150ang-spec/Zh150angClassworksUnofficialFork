@@ -155,9 +155,17 @@ registerRoute(
   }),
 )
 
-// 外部资源缓存
+// 外部静态资源缓存（图片 / 字体 / 脚本 / 样式）
+//
+// 曾经这里是 `url.origin !== self.location.origin` 的 catch-all，把官方 KV API、
+// Socket.IO 长轮询、第三方接口全部塞进 NetworkFirst(10s)。后果是：请求挂起超过 10s 时
+// SW 会返回缓存里的旧 200，业务层拿到"成功"却是旧数据，且跨 token 的缓存键只按 URL，
+// 不同命名空间会互相串味。现在按 request.destination 只放行静态资源；
+// fetch/XHR（destination === ''）一律不经过缓存。
 registerRoute(
-  ({ url }) => url.origin !== self.location.origin,
+  ({ url, request }) =>
+    url.origin !== self.location.origin &&
+    ['image', 'font', 'script', 'style'].includes(request.destination),
   new NetworkFirst({
     cacheName: 'external-resources',
     plugins: [

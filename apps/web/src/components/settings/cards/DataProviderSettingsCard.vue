@@ -229,6 +229,8 @@ export default {
               const res = await axios.get(`${serverUrl}/check`, {
                 method: 'GET',
                 headers,
+                // 诊断路径必须有上界：这里曾走裸 axios，服务器不响应时会一直挂着。
+                timeout: 3000,
               })
               if (res.data.status !== 'success') {
                 throw new Error('服务器响应异常')
@@ -264,6 +266,7 @@ export default {
           const response = await axios.get(`${domain}/check`, {
             method: 'GET',
             headers,
+            timeout: 3000,
           })
 
           if (response.data.status === 'success') {

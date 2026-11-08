@@ -131,15 +131,6 @@ axiosInstance.interceptors.response.use(
   },
 )
 
-export const createRequestWithTimeout = (timeout = DEFAULT_TIMEOUT) => {
-  return axios.create({
-    timeout,
-    headers: {
-      'Content-Type': 'application/json',
-    },
-  })
-}
-
 export const isOnline = () => {
   return typeof navigator !== 'undefined' ? navigator.onLine : true
 }

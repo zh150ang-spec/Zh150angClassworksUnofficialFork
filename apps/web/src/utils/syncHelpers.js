@@ -6,34 +6,45 @@
 // 分页加载全部键名时单页大小（突破单次 1000 条限制）
 export const KEYS_PAGE_SIZE = 1000
 
+// 页数上限：任何异常分页（服务端忽略 skip、键数暴涨）都不得变成死循环
+const MAX_KEY_PAGES = 500
+
 // 批量并发执行时的默认并发度
 export const SYNC_CONCURRENCY = 5
 
 /**
- * 分页加载全部键名（突破 1000 限制）
- * 循环以 KEYS_PAGE_SIZE 分页拉取，直到累计数量达到 total_rows 或本页不足一页。
- * 任意一页失败返回 null，由调用方判断处理。
- * @param {Function} loadFn - 接收 {limit, skip} 参数、返回 {keys, total_rows, success} 的函数
+ * 分页加载全部键名（突破单次 1000 限制）。
+ *
+ * 旧实现以 `total_rows` 作为终止条件，但 `/kv/_keys` 的 `total_rows` 恒等于**当页长度**
+ * 而不是总数（线上实机已验证），于是第一页之后 `allKeys.length >= totalRows` 恒真、立即 break，
+ * 键数超过单页时永久漏同步。同时若服务端把单页上限压到小于 KEYS_PAGE_SIZE，
+ * `keys.length < KEYS_PAGE_SIZE` 也会让循环在第一页就结束。
+ *
+ * 现在只依赖一个事实：**返回空页即到底**。skip 按实际返回条数推进（服务端可能自行压小页大小），
+ * 并对重复键去重；若某页没有带来任何新键，说明服务端未按 skip 翻页，立即停止而不是空转到上限。
+ *
+ * @param {Function} loadFn - 接收 {limit, skip} 参数、返回 {keys, success} 的函数
  * @returns {Promise<{keys: string[], success: boolean} | null>}
  */
 export async function loadAllKeys(loadFn) {
-  const allKeys = []
+  const keys = new Set()
   let skip = 0
 
-  while (true) {
+  for (let page = 0; page < MAX_KEY_PAGES; page++) {
     const result = await loadFn({ limit: KEYS_PAGE_SIZE, skip }).catch(() => null)
     if (!result || result.success === false) return null
 
-    const keys = result.keys || []
-    allKeys.push(...keys)
+    const pageKeys = result.keys || []
+    if (pageKeys.length === 0) break
 
-    const totalRows = result.total_rows || 0
-    if (allKeys.length >= totalRows || keys.length < KEYS_PAGE_SIZE) break
+    const before = keys.size
+    for (const key of pageKeys) keys.add(key)
+    if (keys.size === before) break
 
-    skip += KEYS_PAGE_SIZE
+    skip += pageKeys.length
   }
 
-  return { keys: allKeys, success: true }
+  return { keys: [...keys], success: true }
 }
 
 /**

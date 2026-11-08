@@ -1,50 +1,33 @@
 /**
- * Server rotation utility for Classworks Cloud provider
- * Provides fallback mechanism across multiple server endpoints with
- * latency-based preference, background probing, and response caching.
+ * 服务端解析与故障切换。
+ *
+ * 历史背景：这里曾维护「主站 + 备站」两个地址、每 5 分钟一次 HEAD 探针、按延迟排序的偏好缓存。
+ * 三个问题使它成为纯负担：
+ *   1. 备站 kv-service.wuyuan.dev 是 CF 反代，已确认不可用，探活成功也没有业务价值；
+ *   2. 探针只判 HTTP 可达，不校验响应体，CF 挑战页也会被记为「成功」；
+ *   3. 探针结果会把被选中的站钉为 preferred 最长 5 分钟，一次误判就让后续所有请求先打必死站。
+ *
+ * 现在只保留「一个 provider 对应一个 origin」，以及失败切换的壳（保留公开函数签名，
+ * 调用方无需改动）。探针、偏好缓存、延迟排序全部删除。
  */
 
 import { getSetting } from '@/utils/settings'
 
-// Server list for classworkscloud provider (in default priority order)
-const CLASSWORKS_CLOUD_SERVERS = [
-  'https://kv-service.houlang.cloud',
-  'https://kv-service.wuyuan.dev',
-]
-
-// Cache TTL for server preference (5 minutes)
-const SERVER_PREFERENCE_TTL = 5 * 60 * 1000
-
-// 备站被记住的时间要短：一次故障切换成功后不能把不稳定的镜像钉住 5 分钟。
-// 60 秒后重新探测，主站恢复就立刻切回。
-const FALLBACK_PREFERENCE_TTL = 60 * 1000
-
-// 主站（第一个）优先；备站只有在主站不可达时才会被选为 preferred。
-const PRIMARY_SERVER = CLASSWORKS_CLOUD_SERVERS[0]
-
-// 用应用层的 /check 而不是静态首页做探针：更轻、且能反映真实服务可用性（HEAD / 会遇到 HTML/CF 挑战页）。
-const PROBE_PATH = '/check'
-
-// Probe timeout (3 seconds)
-const PROBE_TIMEOUT_MS = 3000
-
-// Server preference cache
-const serverPreference = {
-  preferred: null,
-  cachedAt: 0,
-  ttlMs: SERVER_PREFERENCE_TTL,
-  probing: false,
-}
+// 官方云服务只保留唯一可用主站。备站已废弃，不再参与任何探测或回退。
+const CLASSWORKS_CLOUD_SERVERS = ['https://kv-service.houlang.cloud']
 
 /**
- * Update the preference cache to mark the given server URL as preferred.
- * @param {string} url
- * @param {number} [ttlMs] - 该项偏好有效期；主站默认 5 分钟，备站只保留 60 秒
+ * Get the list of servers to try for the given provider.
+ * @param {string} provider - The provider type
+ * @returns {string[]} Array of server URLs to try
  */
-function setCachedPreference(url, ttlMs = SERVER_PREFERENCE_TTL) {
-  serverPreference.preferred = url
-  serverPreference.cachedAt = Date.now()
-  serverPreference.ttlMs = ttlMs
+export function getServerList(provider) {
+  if (provider === 'classworkscloud' || provider === 'dual-cloud') {
+    return [...CLASSWORKS_CLOUD_SERVERS]
+  }
+
+  const domain = getSetting('server.domain')
+  return domain ? [domain] : []
 }
 
 /**
@@ -59,115 +42,20 @@ function shouldRotateOnError(error) {
   if (!error.response) {
     return true
   }
-  return error.response.status >= 500
+  const status = error.response.status
+  return status >= 500
 }
 
 /**
- * Probe a single server and return its round-trip latency in milliseconds.
- * Returns Infinity when the server cannot be reached within the timeout.
- * Any HTTP response (including 4xx) counts as reachable.
- * @param {string} serverUrl
- * @returns {Promise<number>}
- */
-async function probeServer(serverUrl) {
-  const controller = new window.AbortController()
-  const timeoutId = setTimeout(() => controller.abort(), PROBE_TIMEOUT_MS)
-  const start = Date.now()
-  try {
-    await fetch(`${serverUrl}${PROBE_PATH}`, { method: 'HEAD', signal: controller.signal })
-    return Date.now() - start
-  } catch {
-    return Infinity
-  } finally {
-    clearTimeout(timeoutId)
-  }
-}
-
-/**
- * Probe all cloud servers concurrently and update the preference cache
- * with the fastest reachable one.  Runs silently in the background.
- */
-async function updateServerPreference() {
-  if (serverPreference.probing) return
-  serverPreference.probing = true
-  try {
-    const results = await Promise.all(
-      CLASSWORKS_CLOUD_SERVERS.map(async (url) => ({
-        url,
-        latency: await probeServer(url),
-      })),
-    )
-    const reachable = results.filter((r) => r.latency < Infinity)
-    if (reachable.length > 0) {
-      // 主站可达时永远优先主站：Cloudflare 镜像的 TLS/丢包抖动会偶尔让 HEAD 更快，
-      // 但实际 API 延迟高一个数量级，不能凭一次探针把全局请求切过去。
-      const primary = results.find((r) => r.url === PRIMARY_SERVER)
-      const chosen =
-        primary && primary.latency < Infinity
-          ? primary
-          : reachable.sort((a, b) => a.latency - b.latency)[0]
-      setCachedPreference(
-        chosen.url,
-        chosen.url === PRIMARY_SERVER ? SERVER_PREFERENCE_TTL : FALLBACK_PREFERENCE_TTL,
-      )
-    }
-  } catch {
-    // Probe failure is non-fatal; keep existing preference
-  } finally {
-    serverPreference.probing = false
-  }
-}
-
-/**
- * Return the cloud server list ordered by cached preference (fastest first).
- * Triggers a background probe when the cache is stale without blocking.
- * @returns {string[]}
- */
-function getOrderedCloudServers() {
-  const now = Date.now()
-  const preferred = serverPreference.preferred
-  const ttl = serverPreference.ttlMs ?? SERVER_PREFERENCE_TTL
-  const cacheStale = now - serverPreference.cachedAt > ttl
-
-  if (cacheStale && !serverPreference.probing) {
-    updateServerPreference().catch(() => {})
-  }
-
-  if (preferred && CLASSWORKS_CLOUD_SERVERS.includes(preferred)) {
-    return [preferred, ...CLASSWORKS_CLOUD_SERVERS.filter((s) => s !== preferred)]
-  }
-  return [...CLASSWORKS_CLOUD_SERVERS]
-}
-
-/**
- * Get the list of servers to try for the given provider.
- * For classworkscloud the list is ordered by latency preference (fastest first).
- * @param {string} provider - The provider type
- * @returns {string[]} Array of server URLs to try
- */
-export function getServerList(provider) {
-  if (provider === 'classworkscloud' || provider === 'dual-cloud') {
-    return getOrderedCloudServers()
-  }
-
-  const domain = getSetting('server.domain')
-  return domain ? [domain] : []
-}
-
-/**
- * Try an operation with server rotation fallback.
+ * Try an operation with server fallback.
  *
- * Key behaviours:
- * - HTTP 4xx responses (e.g. 404) are treated as valid server replies and are
- *   propagated immediately without trying the next server.
- * - Only network errors or HTTP 5xx responses cause rotation to the next server.
- * - On success, the responding server is remembered as the preferred server.
+ * 当前列表只有一个地址，因此这里等价于直接调用；保留该壳是为了让未来重新引入
+ * 多 origin 时不需要改调用方。4xx 视为有效应答，立即抛出、不尝试下一个地址。
  *
  * @param {Function} operation - Async function that receives a serverUrl and returns a promise
  * @param {Object} options
  * @param {string} [options.provider] - Provider type (defaults to current setting)
- * @param {Function} [options.onServerTried] - Callback invoked on each attempt;
- *   receives { url, status, tried } where tried is a snapshot of all attempts so far
+ * @param {Function} [options.onServerTried] - Callback invoked on each attempt
  * @returns {Promise} Result from the first successful server, or throws the last error
  */
 export async function tryWithRotation(operation, options = {}) {
@@ -192,14 +80,6 @@ export async function tryWithRotation(operation, options = {}) {
       if (hasCallback) {
         onServerTried({ url: serverUrl, status: 'success', tried: [...triedServers] })
       }
-
-      if (provider === 'classworkscloud' || provider === 'dual-cloud') {
-        setCachedPreference(
-          serverUrl,
-          serverUrl === PRIMARY_SERVER ? SERVER_PREFERENCE_TTL : FALLBACK_PREFERENCE_TTL,
-        )
-      }
-
       return result
     } catch (error) {
       if (!shouldRotateOnError(error)) {
@@ -221,6 +101,10 @@ export async function tryWithRotation(operation, options = {}) {
     }
   }
 
+  if (!servers.length) {
+    throw new Error('未配置服务器地址')
+  }
+
   console.error('All servers failed. Tried:', triedServers)
   const error = lastError || new Error('All servers failed')
   error.triedServers = triedServers
@@ -229,22 +113,20 @@ export async function tryWithRotation(operation, options = {}) {
 
 /**
  * Get the effective server URL for the current provider.
- * For classworkscloud, returns the cached preferred server (fastest known),
- * falling back to the first server in the list.
  * @returns {string} Server URL
  */
 export function getEffectiveServerUrl() {
   const provider = getSetting('server.provider')
 
   if (provider === 'classworkscloud' || provider === 'dual-cloud') {
-    return serverPreference.preferred || CLASSWORKS_CLOUD_SERVERS[0]
+    return CLASSWORKS_CLOUD_SERVERS[0]
   }
 
   return getSetting('server.domain') || ''
 }
 
 /**
- * Check if rotation is enabled for the current provider.
+ * Check if the provider uses the official cloud origin.
  * @returns {boolean}
  */
 export function isRotationEnabled() {

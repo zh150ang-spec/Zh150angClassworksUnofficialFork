@@ -99,11 +99,17 @@ describe('dataProvider.loadData 错误码保真', () => {
     expect(kvServerProvider.loadData).toHaveBeenCalledTimes(1)
   })
 
-  it('可重试失败会重试 3 次，确定性结果（NOT_FOUND）不重试', async () => {
+  // 契约变更（L0）：数据层不再叠加第二层重试。重试只在 axios 响应拦截器里按
+  // netRetryPolicy 的预算发生（见 netRetryPolicy.test.js）。此断言的作用是防止有人
+  // 又在数据层补一层 retry —— 那会让「一次请求的最坏耗时」重新变成不可计算的乘积。
+  it('provider 层只调用一次：重试由传输层负责，不在数据层叠加', async () => {
     useProvider('classworkscloud')
     kvServerProvider.loadData.mockResolvedValue(networkError())
-    await dataProvider.loadData('board')
-    expect(kvServerProvider.loadData).toHaveBeenCalledTimes(3)
+
+    const result = await dataProvider.loadData('board')
+
+    expect(kvServerProvider.loadData).toHaveBeenCalledTimes(1)
+    expect(result.error.code).toBe('NETWORK_ERROR')
 
     vi.clearAllMocks()
     kvServerProvider.loadData.mockResolvedValue(notFound())

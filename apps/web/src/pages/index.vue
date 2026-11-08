@@ -1182,14 +1182,11 @@ export default {
           } else if (response.error.code === 'NETWORK_ERROR') {
             const provider = getSetting('server.provider')
             const isDualMode = provider === 'dual-cloud' || provider === 'dual-server'
-            const isLocalOnly = provider === 'local'
 
             this.state.showNoDataMessage = true
             this.state.noDataMessage = isDualMode
               ? '暂无本地数据，请先联网同步'
-              : isLocalOnly
-                ? '暂无本地数据'
-                : response.error.message || '暂时无法连接云端，请稍后重试'
+              : response.error.message || '暂时无法连接云端，请稍后重试'
             if (
               forceClear ||
               !this.state.boardData ||
