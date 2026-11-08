@@ -85,9 +85,16 @@
               "
             />
           </template>
-          <v-list-item-title> 离线队列: {{ offlineQueueItems.length }} 项 </v-list-item-title>
+          <v-list-item-title> 待上传: {{ offlineQueueItems.length }} 项 </v-list-item-title>
           <v-list-item-subtitle>
-            {{ offlineQueueItems.length > 0 ? '等待同步到云端' : '所有数据已同步' }}
+            <template v-if="queueConflicts > 0">
+              {{ queueConflicts }} 项冲突待处理，请在提示中选择保留哪一份
+            </template>
+            <template v-else-if="queueBlocked > 0">
+              {{ queueBlocked }} 项被云端拒绝，需检查访问凭证
+            </template>
+            <template v-else-if="offlineQueueItems.length > 0"> 等待同步到云端 </template>
+            <template v-else> 所有数据已同步 </template>
           </v-list-item-subtitle>
           <template #append>
             <v-btn
@@ -212,6 +219,8 @@ export default {
       localWriteFailures: [],
       queueExpanded: false,
       queueLoading: false,
+      queueConflicts: 0,
+      queueBlocked: 0,
     }
   },
   computed: {
@@ -287,9 +296,17 @@ export default {
         } else {
           this.offlineQueueItems = []
         }
+
+        // 冲突与「被云端拒绝」不属于待上传，单独计数并如实展示，
+        // 否则队列会看起来「永远差几项」。
+        const status = await dataProvider.getSyncStatus()
+        this.queueConflicts = status.conflicts || 0
+        this.queueBlocked = status.blocked || 0
       } catch (e) {
         console.warn('加载离线队列失败:', e)
         this.offlineQueueItems = []
+        this.queueConflicts = 0
+        this.queueBlocked = 0
       } finally {
         this.queueLoading = false
       }
@@ -317,10 +334,21 @@ export default {
       return formatDate(timestamp)
     },
     async forceSync() {
-      await BackgroundSyncService.forceSyncNow()
+      // 「立即同步」必须汇报真实结果：队列没清空就不能说同步完成。
+      const result = await dataProvider.syncAllToCloud()
+
       this.updateSyncStatus()
       await this.loadOfflineQueue()
-      this.$message.success('同步成功', '数据已同步完成')
+
+      if (result.success) {
+        this.$message.success(
+          '同步完成',
+          result.uploaded > 0 ? `已上传 ${result.uploaded} 项` : '云端已是最新，无需上传',
+        )
+        return
+      }
+
+      this.$message.error('同步未完成', result.error?.message || '仍有内容未上传')
     },
   },
 }

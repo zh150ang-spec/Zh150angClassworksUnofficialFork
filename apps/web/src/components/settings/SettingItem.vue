@@ -369,32 +369,45 @@ export default {
         }
       }
 
-      // 处理数字类型的设置
-      if (this.type === 'number' && this.definition.validate) {
-        const validateStr = this.definition.validate.toString()
-
-        // 尝试提取最小值
+      // 数值范围：优先取设置定义里显式的 min / max / step。
+      //
+      // 旧实现只用正则解析 validate 函数源码（/value >= (\d+)/）。对没有 validate 的项、
+      // 或写成 `value >= 1 && value` 的项，会静默退化成 0~100：于是默认 300 的
+      // 「一言刷新间隔」一打开就超范围、加号按不动，看起来像这个控件被删掉了。
+      if (this.type === 'number') {
+        const definition = this.definition
+        const validateStr =
+          typeof definition.validate === 'function' ? definition.validate.toString() : ''
         const minMatch = validateStr.match(/value\s*>=\s*(\d+)/)
-        if (minMatch) {
-          this.minValue = Number(minMatch[1])
-        }
-
-        // 尝试提取最大值
         const maxMatch = validateStr.match(/value\s*<=\s*(\d+)/)
-        if (maxMatch) {
-          this.maxValue = Number(maxMatch[1])
+
+        this.minValue = Number.isFinite(definition.min)
+          ? definition.min
+          : minMatch
+            ? Number(minMatch[1])
+            : 0
+
+        this.maxValue = Number.isFinite(definition.max)
+          ? definition.max
+          : maxMatch
+            ? Number(maxMatch[1])
+            : Number.MAX_SAFE_INTEGER
+
+        if (Number.isFinite(definition.step)) {
+          this.stepValue = definition.step
+        } else {
+          const range = this.maxValue - this.minValue
+          if (range > 10000) this.stepValue = 100
+          else if (range > 100) this.stepValue = 10
+          else if (range > 20) this.stepValue = 5
+          else if (range > 10) this.stepValue = 2
+          else this.stepValue = 1
         }
 
-        // 设置合理的步长
-        const range = this.maxValue - this.minValue
-        if (range > 100) {
-          this.stepValue = 10
-        } else if (range > 20) {
-          this.stepValue = 5
-        } else if (range > 10) {
-          this.stepValue = 2
-        } else {
-          this.stepValue = 1
+        // 存量值可能落在范围之外（旧版本按 0~100 存的 300）：只在显示层夹紧，
+        // 用户不碰它就不会写回，避免「打开设置页就改了用户配置」。
+        if (typeof this.localValue === 'number') {
+          this.localValue = Math.min(this.maxValue, Math.max(this.minValue, this.localValue))
         }
       }
     },

@@ -16,6 +16,7 @@ import { getSetting } from '@/utils/settings'
  *
  * 外部依赖说明：
  * - shouldSkipRefresh()：返回 true 时跳过本次刷新
+ * - refreshData()：可选，先向远端确认版本（L1 起读路径本地优先，缺了它只会读到旧缓存）
  * - downloadData()：触发数据下载
  * - loadPersistentNotifications()：触发通知列表刷新
  *
@@ -43,8 +44,17 @@ export function useAutoRefresh() {
       refreshInterval.value = null
     }
     if (autoRefresh) {
-      refreshInterval.value = setInterval(() => {
+      refreshInterval.value = setInterval(async () => {
         if (!ctx.shouldSkipRefresh()) {
+          // L1：downloadData 只读本地缓存，必须先把远端的版本变化拉下来。
+          // refreshData 不存在时退化为纯本地读取（不影响纯本地模式）。
+          if (typeof ctx.refreshData === 'function') {
+            try {
+              await ctx.refreshData()
+            } catch (e) {
+              console.warn('自动刷新远端数据失败:', e)
+            }
+          }
           ctx.downloadData()
           ctx.loadPersistentNotifications()
         }

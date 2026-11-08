@@ -25,6 +25,13 @@ import { ICON } from '@/utils/icons'
 import messageService from '@/utils/message'
 import { watchSettings } from '@/utils/settings'
 import BackgroundSyncService from '@/utils/backgroundSync'
+import { ensureMigrated } from '@/data/syncDb'
+import { initSyncNotifier } from '@/sync/syncNotifier'
+
+// 旧库（ClassworksDB）→ 新库（ClassworksSyncDB）的一次性只读导入。
+// 读路径也会 await 同一个 promise，这里提前触发只是让导入更早开始。
+ensureMigrated().catch(() => {})
+initSyncNotifier()
 
 const app = createApp(App)
 

@@ -90,9 +90,24 @@ export default defineComponent({
 
     const unsubscribe = messageService?.onSnackbar?.(addMessage)
 
+    // 动作分发：此前模板里绑定了 handleAction，但 setup 从未导出它，
+    // 于是所有带按钮的消息（包括数据冲突提示）点了就抛 TypeError。
+    const handleAction = async (id, action) => {
+      try {
+        if (action && typeof action.onClick === 'function') {
+          await action.onClick()
+        }
+      } catch (error) {
+        console.error('消息动作执行失败:', error)
+      }
+      if (!action || action.keepOpen !== true) {
+        removeMessage(id)
+      }
+    }
+
     onBeforeUnmount(() => unsubscribe?.())
 
-    return { messages, icons, removeMessage, ICON }
+    return { messages, icons, removeMessage, handleAction, ICON }
   },
 })
 </script>

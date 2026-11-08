@@ -756,7 +756,7 @@ export default {
     async loadSyncStatus() {
       if (!this.isDualMode) return
       try {
-        const status = await dataProvider.getSyncStatus()
+        const status = await dataProvider.getSyncStatus({ includeCloudCount: true })
         this.syncStatus = status
       } catch (error) {
         console.warn('获取同步状态失败:', error)
@@ -791,10 +791,15 @@ export default {
       try {
         const result = await dataProvider.syncAllToCloud()
         if (result.success) {
-          this.$message.success('同步完成', `${result.synced} 条成功, ${result.failed} 条失败`)
+          this.$message.success(
+            '同步完成',
+            result.uploaded > 0 ? `已上传 ${result.uploaded} 项` : '云端已是最新，无需上传',
+          )
           await this.loadSyncStatus()
         } else {
-          this.$message.error('同步失败', result.error?.message)
+          // 队列没清空就不能报成功：冲突/被拒/仍在队列都要如实说出来
+          this.$message.error('同步未完成', result.error?.message || '仍有内容未上传')
+          await this.loadSyncStatus()
         }
       } catch (error) {
         this.$message.error('同步失败', error.message)

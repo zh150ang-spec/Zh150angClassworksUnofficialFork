@@ -84,6 +84,10 @@
           <p>总计: {{ result.summary.total }}</p>
           <p>成功: {{ result.summary.successful }}</p>
           <p>失败: {{ result.summary.failed }}</p>
+          <p class="mt-3">{{ result.message }}</p>
+          <p v-if="result.remainsInQueue" class="text-caption text-medium-emphasis">
+            未上传的内容仍在本机队列中，网络恢复后会自动重试；若提示冲突，需要你选择保留哪一份。
+          </p>
         </div>
         <div v-else-if="error">
           <p class="text-error">
@@ -104,9 +108,7 @@
 <script setup>
 import { ref, watch } from 'vue'
 import { kvLocalProvider } from '@/utils/providers/kvLocalProvider'
-import { getSetting } from '@/utils/settings'
-import { getEffectiveServerUrl } from '@/utils/serverRotation'
-import axios from '@/axios/axios'
+import dataProvider from '@/utils/dataProvider'
 
 const props = defineProps({
   modelValue: Boolean,
@@ -224,71 +226,36 @@ const migrate = async () => {
   result.value = null
 
   try {
-    const batchData = {}
+    // 这条路径不再直接 POST `_batchimport`：那会绕开待发件箱，
+    // 让云端与本地的版本基线脱节，下一次对账就把它当成「别人改过」。
+    // 现在只是把用户选中的键标记为「显式覆盖云端」并排进队列，再由唯一的
+    // 上传执行器推上去——用的还是同一条写路径、同一套错误处理。
+    const total = selectedKeys.value.length
+    let queued = 0
     for (const key of selectedKeys.value) {
-      const res = await kvLocalProvider.loadData(key)
-      if (res) {
-        // kvLocalProvider.loadData returns formatResponse(JSON.parse(data)) which is just the data object if successful?
-        // Let's check formatResponse in dataProvider.js: export const formatResponse = (data) => data;
-        // So it returns the data directly?
-        // Wait, kvLocalProvider.js: return formatResponse(JSON.parse(data));
-        // But if error: return formatError(...) which returns { success: false, error: ... }
-        // formatResponse is just identity function.
-        // So if success, it returns the object.
-        // But wait, formatError returns an object with success: false.
-        // If success, it returns the data object directly?
-        // Let's re-read dataProvider.js
-
-        // export const formatResponse = (data) => data;
-        // export const formatError = (message, code = "UNKNOWN_ERROR") => ({ success: false, error: {code, message} });
-
-        // So if successful, it returns the data object.
-        // If failed, it returns { success: false, ... }
-        // This is a bit ambiguous if the data object itself has a success property.
-        // But assuming the data is what we want.
-
-        // However, looking at kvLocalProvider.js:
-        // if (!data) return formatError(...)
-        // return formatResponse(JSON.parse(data))
-
-        // So if I get an object that has success: false, it might be an error.
-        // But usually data is just the stored object.
-
-        if (res && res.success === false && res.error) {
-          console.warn(`Skipping key ${key} due to load error`, res.error)
-          continue
-        }
-        batchData[key] = res
-      }
+      const accepted = await dataProvider.enqueueUpload(key)
+      if (accepted) queued++
     }
 
-    const serverUrl = getEffectiveServerUrl()
-    const token = getSetting('server.kvToken')
-
-    if (!serverUrl || !token) {
-      throw new Error('请先配置服务器地址和 Token')
+    if (queued === 0) {
+      throw new Error('选中的数据在本地不存在，无法上传')
     }
 
-    // Remove trailing slash if present
-    const baseUrl = serverUrl.replace(/\/$/, '')
-
-    const response = await axios.post(`${baseUrl}/kv/_batchimport`, batchData, {
-      headers: {
-        Authorization: `Bearer ${token}`,
-        'Content-Type': 'application/json',
+    const push = await dataProvider.syncAllToCloud()
+    result.value = {
+      summary: {
+        total,
+        successful: push.uploaded || 0,
+        failed: Math.max(0, push.remaining || 0),
       },
-    })
-
-    if (response.data && response.data.code === 200) {
-      result.value = response.data.data
-      resultDialog.value = true
-      dialog.value = false
-    } else {
-      throw new Error(response.data?.message || '迁移失败')
+      message: push.success ? '选中的数据已全部上传' : push.error?.message || '部分内容仍未上传',
+      remainsInQueue: !push.success,
     }
+    resultDialog.value = true
+    dialog.value = false
   } catch (e) {
     console.error(e)
-    error.value = e.response?.data?.message || e.message || '发生未知错误'
+    error.value = e.message || '发生未知错误'
     resultDialog.value = true
   } finally {
     migrating.value = false

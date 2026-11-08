@@ -886,6 +886,7 @@ export default {
         getDateString: () => this.state.dateString,
         getBoardData: () => this.state.boardData,
         downloadData: () => this.downloadData(),
+        refreshData: (key) => dataProvider.refreshData(key),
         shouldSkipRefresh: () => this.shouldSkipRefresh(),
         loadPersistentNotifications: () => this.loadPersistentNotifications(),
         showMessage: (type, title, content) => this.$message[type](title, content),
@@ -894,6 +895,7 @@ export default {
       // 注入 autoRefresh composable 的外部依赖（延迟绑定）
       this.setAutoRefreshContext({
         shouldSkipRefresh: () => this.shouldSkipRefresh(),
+        refreshData: () => dataProvider.refreshData('classworks-data-' + this.state.dateString),
         downloadData: () => this.downloadData(),
         loadPersistentNotifications: () => this.loadPersistentNotifications(),
       })
@@ -1406,6 +1408,9 @@ export default {
 
       if (this.refreshBeforeEdit) {
         try {
+          // L1：先向云端确认版本，再读本地。downloadData 本身只读本地缓存，
+          // 单靠它不会拿到别的设备刚写的内容。
+          await dataProvider.refreshData('classworks-data-' + this.state.dateString)
           await this.downloadData()
         } catch (err) {
           console.error('刷新数据失败:', err)

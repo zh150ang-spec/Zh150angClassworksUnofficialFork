@@ -1,53 +1,34 @@
-import { kvLocalProvider } from '@/utils/providers/kvLocalProvider'
-import { kvServerProvider } from '@/utils/providers/kvServerProvider'
+/**
+ * 数据层门面（L1）。
+ *
+ * 语义（与旧实现的关键差别）：
+ * - **云端是共识，本地是缓存 + 待发件箱。** 读优先读本地，本地没有才等远端；
+ *   写只落本地并排队，不等网络。
+ * - 写路径不再有合并：`saveData(key, 文档)` 就是整份覆盖本地缓存，云端上传由 uploader
+ *   用 base/remote/desired 三方比较决定「直接写 / 确认已落地 / 冲突」。
+ * - 这里不再有 provider 分支工厂、离线队列、内存暂存、多层重试。网络状态只影响
+ *   「要不要尝试远端」，不影响数据语义。
+ *
+ * 保留同名同返回值的公开方法，是为了让 `index.vue` 等调用方零改动；后续再逐组件收口。
+ */
+
 import { getSetting, setSetting } from '@/utils/settings'
 import { getEffectiveServerUrl } from '@/utils/serverRotation'
 import { networkStatus } from '@/utils/networkStatus'
-import backgroundSync from '@/utils/backgroundSync'
-import { rmwWriteServer, computeDataHash } from '@/utils/rmw'
-import { spoolWrite, setSpoolFlushHandler } from '@/utils/pendingWriteSpool'
-import messageService from '@/utils/message'
-import { loadAllKeys, runWithConcurrency, SYNC_CONCURRENCY } from '@/utils/syncHelpers'
-
-// 云端单存储模式的暂存补写实现：用 RMW 补写，避免把云端已有数据直接覆盖
-setSpoolFlushHandler((key, data) => rmwWriteServer(key, data))
-
-/**
- * 本地副本写入失败登记表。
- *
- * 背景：双存储下"云端成功、本地失败"以前只是把 localFailed 放进返回值，而全仓没有任何消费方，
- * 于是本地副本静默过期（离线时读到旧数据），用户与设置页都看不到。
- * 这里记录失败项供设置页展示；不做应用内通知，以免违反"自动保存不得通知"的约定。
- */
-const localWriteFailures = new Map()
-
-function recordLocalWriteFailure(key) {
-  const previous = localWriteFailures.get(key)
-  localWriteFailures.set(key, {
-    key,
-    count: (previous?.count || 0) + 1,
-    lastAt: Date.now(),
-  })
-}
-
-function clearLocalWriteFailure(key) {
-  if (localWriteFailures.has(key)) {
-    localWriteFailures.delete(key)
-  }
-}
+import { kvApi } from '@/sync/kvApi'
+import * as uploader from '@/sync/uploader'
+import * as repo from '@/data/documentRepository'
+import { listLocalKeys, readDoc } from '@/data/documentRepository'
+import { notifyConflict } from '@/sync/syncNotifier'
 
 export const formatResponse = (data) => data
 
-// 「重试有意义」的错误码：网络类故障与服务器 5xx。业务拒绝（未授权/无权限/不存在）不在此列，
-// 它们必须快速失败并把错误码原样交给调用方，否则会被误判成「键不存在」而套用默认配置。
 const RETRYABLE_ERROR_CODES = new Set([
   'NETWORK_ERROR',
   'SERVER_LOAD_ERROR',
-  'SERVER_SAVE_ERROR',
   'SERVER_READ_FAILED',
-  'RETRY_EXHAUSTED',
+  'DATA_UNAVAILABLE',
   'LOAD_ERROR',
-  'QUEUE_ERROR',
 ])
 
 export const formatError = (message, code = 'UNKNOWN_ERROR', options = {}) => {
@@ -63,175 +44,111 @@ export const formatError = (message, code = 'UNKNOWN_ERROR', options = {}) => {
   }
 }
 
-// 重试只保留一层：axios 响应拦截器（netRetryPolicy 的有界预算）。
-// 这里原来还有一层 retryOperation，两者相乘后单次请求的最坏耗时无法计算；
-// 且该层只对 retryable 且未 retryExhausted 的结果重试，实际上永远不触发，已删除。
-
 let _isReadOnly = false
 
-function isEmptyArray(value) {
-  return Array.isArray(value) && value.length === 0
+function isLocalOnly() {
+  return getSetting('server.provider') === 'kv-local'
+}
+
+function mapHttpError(error) {
+  if (error?.kind === 'auth') {
+    return formatError(error.message || '认证失败', 'UNAUTHORIZED')
+  }
+  if (error?.kind === 'forbidden') {
+    return formatError(error.message || '无权限访问', 'PERMISSION_DENIED')
+  }
+  if (error?.kind === 'rate_limited') {
+    return formatError('请求过于频繁，稍后自动重试', 'RATE_LIMITED', { retryable: true })
+  }
+  if (error?.kind === 'server') {
+    return formatError(error.message || '服务器错误', 'SERVER_LOAD_ERROR')
+  }
+  return formatError(error?.message || '网络连接失败', 'NETWORK_ERROR')
 }
 
 /**
- * 通知用户 RMW 合并冲突
- * @param {string} key - 数据键名
- * @param {Array} conflicts - 冲突列表
- * @param {*} localData - 本地原始数据
- * @param {*} serverData - 云端当前数据（合并前的）
+ * 从远端刷新单个 key（先取元数据，只有版本变了才取正文）。
+ *
+ * 「谁改了」只比较服务端返回的 updatedAt，绝不拿本地时钟去比——本地时钟可能比服务端快十几秒。
+ *
+ * @param {string} key
+ * @returns {Promise<{ok:boolean, value?:*, changed?:boolean, conflict?:boolean, code?:string, message?:string}>}
  */
-function notifyRmwConflict(key, conflicts, localData, serverData) {
-  if (!conflicts || conflicts.length === 0) return
-
-  const conflictDescriptions = conflicts
-    .map((c) => {
-      if (c.id !== undefined) {
-        // 数组项冲突
-        const serverDisplay = extractHumanDescription(c.serverValue)
-        const localDisplay = extractHumanDescription(c.localValue)
-        return `ID "${c.id}": 云端为 "${serverDisplay}",你的为 "${localDisplay}"`
-      } else {
-        // 对象字段冲突
-        const serverDisplay = extractHumanDescription(c.serverValue)
-        const localDisplay = extractHumanDescription(c.localValue)
-        return `字段 "${c.path}": 云端为 "${serverDisplay}",你的为 "${localDisplay}"`
-      }
-    })
-    .join('; ')
-
-  // 创建操作按钮
-  const actions = [
-    {
-      label: '使用云端',
-      color: 'primary',
-      variant: 'flat',
-      onClick: async () => {
-        try {
-          // 用云端数据覆盖本地
-          await kvLocalProvider.saveData(key, serverData)
-          messageService.success('已使用云端数据', '本地数据已更新为云端版本')
-        } catch (error) {
-          messageService.error('操作失败', '无法更新本地数据: ' + error.message)
-        }
-      },
-    },
-    {
-      label: '换用我的修改',
-      color: 'warning',
-      variant: 'flat',
-      onClick: async () => {
-        try {
-          // 用本地数据覆盖云端
-          const result = await kvServerProvider.saveData(key, localData)
-          if (result && result.success !== false) {
-            messageService.success('已使用你的修改', '云端数据已更新为你的版本')
-          } else {
-            messageService.error('操作失败', '无法更新云端数据')
-          }
-        } catch (error) {
-          messageService.error('操作失败', '无法更新云端数据: ' + error.message)
-        }
-      },
-    },
-  ]
-
-  messageService.warning(
-    '数据冲突',
-    `你刚才修改的内容已被他人先修改过，已按「你的修改优先」合并写入云端。${conflictDescriptions}`,
-    {
-      // 冲突结果**已经落地**，15s 自动消失会让用户来不及选择就默认接受本地覆盖云端。
-      // 因此改为常驻，直到用户明确选择「使用云端」或「换用我的修改」。
-      timeout: -1,
-      closable: false,
-      actions,
-    },
-  )
-}
-
-/**
- * 提取人类可读的描述
- * @param {*} value - 要描述的值
- * @returns {string} - 人类可读的描述
- */
-function extractHumanDescription(value) {
-  if (value === null || value === undefined) return '空'
-  if (typeof value === 'string') return value.length > 50 ? value.substring(0, 50) + '...' : value
-  if (typeof value === 'number' || typeof value === 'boolean') return String(value)
-  if (Array.isArray(value)) return `数组(${value.length}项)`
-  if (typeof value === 'object') {
-    // 尝试提取有意义的字段
-    if (value.name) return value.name
-    if (value.title) return value.title
-    if (value.id) return `ID:${value.id}`
-    return '对象'
-  }
-  return '未知'
-}
-
-function mergeData(local, cloud, isReadOnly) {
-  if (!cloud) return local
-  if (!local) return cloud
-
-  if (Array.isArray(local) && Array.isArray(cloud)) {
-    if (isReadOnly) {
-      if (isEmptyArray(cloud) && !isEmptyArray(local)) return [...local]
-      return [...cloud]
-    }
-    if (isEmptyArray(local) && !isEmptyArray(cloud)) return [...cloud]
-    return [...local]
+async function refreshDoc(key) {
+  if (isLocalOnly()) {
+    const doc = await readDoc(key)
+    return doc ? { ok: true, value: doc.value } : { ok: false, code: 'NOT_FOUND' }
   }
 
-  if (typeof local === 'object' && typeof cloud === 'object') {
-    if (isReadOnly) {
-      const merged = { ...cloud }
-      for (const key of Object.keys(local)) {
-        if (!(key in cloud)) {
-          merged[key] = local[key]
-        } else if (typeof local[key] === 'object' && typeof cloud[key] === 'object') {
-          merged[key] = mergeData(local[key], cloud[key], isReadOnly)
-        }
-      }
-      return merged
-    }
-    const merged = { ...local }
-    for (const key of Object.keys(cloud)) {
-      if (!(key in local)) {
-        merged[key] = cloud[key]
-      } else if (typeof local[key] === 'object' && typeof cloud[key] === 'object') {
-        merged[key] = mergeData(local[key], cloud[key], isReadOnly)
-      }
-    }
-    return merged
+  if (!networkStatus.isBrowserOnline()) {
+    const doc = await readDoc(key)
+    if (doc) return { ok: true, value: doc.value, offline: true }
+    return { ok: false, code: 'NETWORK_OFFLINE', message: '网络不可用' }
   }
 
-  return isReadOnly ? cloud : local
-}
+  let meta
+  try {
+    meta = await kvApi.getDocMeta(key)
+  } catch (error) {
+    if (error.kind === 'not_found') {
+      await repo.applyRemote(key, null, 0, false)
+      return { ok: false, code: 'NOT_FOUND', message: '数据不存在' }
+    }
+    const doc = await readDoc(key).catch(() => null)
+    if (doc) return { ok: true, value: doc.value, stale: true, error: mapHttpError(error) }
+    return { ...mapHttpError(error), ok: false }
+  }
 
-function isDualMode(provider) {
-  return provider === 'dual-cloud' || provider === 'dual-server'
+  try {
+    const doc = await readDoc(key)
+    if (doc && meta.updatedAt && meta.updatedAt === doc.remoteUpdatedAt) {
+      // 版本没变：一个元数据请求就够了，不下载正文
+      return { ok: true, value: doc.value, unchanged: true }
+    }
+
+    const value = await kvApi.getDoc(key)
+    const outcome = await repo.applyRemote(key, value, meta.updatedAt, true)
+    const current = await readDoc(key)
+
+    if (outcome.conflict) {
+      notifyConflict(key).catch(() => {})
+      return {
+        ...formatError('云端与本地都有改动，需要你确认保留哪一份', 'CONFLICT_SERVER'),
+        ok: false,
+        conflict: true,
+        value: current?.value ?? value,
+      }
+    }
+
+    return { ok: true, value: current?.value ?? value, changed: Boolean(outcome.applied) }
+  } catch (error) {
+    const doc = await readDoc(key).catch(() => null)
+    if (doc) return { ok: true, value: doc.value, stale: true, error: mapHttpError(error) }
+    return { ...mapHttpError(error), ok: false }
+  }
 }
 
 export default {
   setReadOnlyState(isReadOnly) {
     _isReadOnly = !!isReadOnly
+    uploader.setReadOnly(_isReadOnly)
   },
 
   isReadOnly() {
     return _isReadOnly
   },
 
-  /** 本地副本写入失败的 key 列表（设置页读取） */
+  /** 兼容旧设置页的本地写失败登记（新模型下写入失败会直接向调用方报错，不再静默登记） */
   getLocalWriteFailures() {
-    return [...localWriteFailures.values()]
+    return []
   },
 
   getLocalWriteFailureCount() {
-    return localWriteFailures.size
+    return 0
   },
 
-  /** 清空本地写失败登记（例如用户主动全量同步后） */
   clearLocalWriteFailures() {
-    localWriteFailures.clear()
+    // no-op：新模型不再有「云端成功、本地静默失败」这种状态
   },
 
   checkNamespaceChange() {
@@ -241,16 +158,13 @@ export default {
     if (!currentNamespace) {
       return { changed: false, current: '', previous: lastKnown }
     }
-
     if (!lastKnown) {
       setSetting('device.lastKnownNamespace', currentNamespace)
       return { changed: false, current: currentNamespace, previous: '' }
     }
-
     if (currentNamespace !== lastKnown) {
       return { changed: true, current: currentNamespace, previous: lastKnown }
     }
-
     return { changed: false, current: currentNamespace, previous: lastKnown }
   },
 
@@ -260,316 +174,87 @@ export default {
   },
 
   async exportLocalData() {
-    try {
-      const keysResult = await loadAllKeys((opts) => kvLocalProvider.loadKeys(opts))
-      if (!keysResult) return null
-
-      const allData = {}
-      for (const key of keysResult.keys) {
-        const result = await kvLocalProvider.loadData(key)
-        if (result && result.success !== false) {
-          allData[key] = result
-        }
-      }
-      return allData
-    } catch (e) {
-      console.warn('导出本地数据失败:', e)
-      return null
+    const keys = await listLocalKeys().catch(() => [])
+    const allData = {}
+    for (const key of keys) {
+      const doc = await readDoc(key)
+      if (doc) allData[key] = doc.value
     }
+    return allData
   },
 
+  /**
+   * 读取一份文档。
+   *
+   * 本地命中直接返回（不触网、不阻塞）；本地没有才等远端。这样「点开一科」在绝大多数
+   * 情况下是纯本地读取，与传统语义的区别只在「本地缺失」这一分支。
+   */
   loadData: async (key) => {
-    const provider = getSetting('server.provider')
-
-    // 严格模式：仅云端（不访问本地）
-    if (provider === 'kv-server' || provider === 'classworkscloud') {
-      if (!networkStatus.isOnline()) {
-        return formatError('网络不可用', 'NETWORK_OFFLINE')
-      }
-      try {
-        const result = await kvServerProvider.loadData(key)
-        if (result && result.success !== false) {
-          networkStatus.noteRequestSuccess()
-          return result
-        }
-        // 错误码保真：只有 provider 明确返回 NOT_FOUND 才是「不存在」，
-        // 其余失败（401/403/5xx/网络）必须原样上抛，不能被折叠成「数据不存在」。
-        return result ?? formatError('云端数据加载失败', 'SERVER_LOAD_ERROR')
-      } catch (error) {
-        return formatError('云端数据加载失败: ' + error.message, 'SERVER_LOAD_ERROR')
-      }
-    }
-
-    // 双模式：云端和本地都存储完整数据
-    if (isDualMode(provider)) {
-      if (networkStatus.isOnline()) {
-        try {
-          const [localResult, serverResult] = await Promise.all([
-            kvLocalProvider.loadData(key).catch(() => null),
-            kvServerProvider.loadData(key),
-          ])
-
-          const localOk = localResult && localResult.success !== false
-          const serverOk = serverResult && serverResult.success !== false
-
-          if (serverOk) {
-            networkStatus.noteRequestSuccess()
-          }
-
-          if (serverOk && localOk) {
-            const merged = mergeData(localResult, serverResult, _isReadOnly)
-            if (computeDataHash(merged) !== computeDataHash(localResult)) {
-              await kvLocalProvider.saveData(key, merged).catch(() => {})
-            }
-            return merged
-          }
-
-          if (serverOk) {
-            await kvLocalProvider.saveData(key, serverResult).catch(() => {})
-            return serverResult
-          }
-
-          if (localOk) {
-            // 只是「本次云端读取失败」，不足以判定整个服务器不可达：
-            // 交给 noteRequestFailure 记录证据 + 触发一次去抖探测，由心跳决定是否进入离线模式。
-            networkStatus.noteRequestFailure()
-            return localResult
-          }
-
-          // 双失败：区分「两边都确认没有该键（真缺失）」与「两边都故障」。
-          // 前者必须返回 NOT_FOUND，后者的错误码不得被上层当成缺失（否则会套用默认配置覆盖云端）。
-          const localMissing = localResult?.error?.code === 'NOT_FOUND'
-          const serverMissing = serverResult?.error?.code === 'NOT_FOUND'
-          if (localMissing && serverMissing) {
-            return formatError('数据不存在', 'NOT_FOUND')
-          }
-          return formatError('无法加载数据：云端和本地均不可用', 'DATA_UNAVAILABLE', {
-            retryable: true,
-          })
-        } catch (error) {
-          networkStatus.noteRequestFailure()
-          try {
-            const localResult = await kvLocalProvider.loadData(key)
-            if (localResult && localResult.success !== false) {
-              return localResult
-            }
-          } catch (e) {
-            console.warn('本地数据加载失败:', e)
-          }
-          return formatError('数据加载失败: ' + error.message, 'LOAD_ERROR')
-        }
-      } else {
-        // 离线时：双模式可使用本地缓存
-        try {
-          const localResult = await kvLocalProvider.loadData(key)
-          if (localResult && localResult.success !== false) {
-            return localResult
-          }
-          return formatError('离线且本地无数据', 'DATA_NOT_FOUND')
-        } catch (error) {
-          return formatError('离线数据加载失败: ' + error.message, 'LOCAL_LOAD_ERROR')
-        }
-      }
-    }
-
-    // 默认：本地模式
     try {
-      const result = await kvLocalProvider.loadData(key)
-      if (result && result.success !== false) {
-        return result
+      const doc = await readDoc(key)
+      if (doc) {
+        // 从旧库导入的文档 remoteUpdatedAt 为 0，也就是「不知道云端是哪一版」。
+        // 这种情况下编辑会产生一个没有基线的待上传项，上传时只能判冲突。
+        // 这里在后台补一次版本（不阻塞返回），让随后的保存能带上正确的 base。
+        if (!doc.remoteUpdatedAt && !isLocalOnly() && networkStatus.isBrowserOnline()) {
+          refreshDoc(key).catch(() => {})
+        }
+        return doc.value
       }
-      return result ?? formatError('本地数据不存在', 'DATA_NOT_FOUND')
     } catch (error) {
       return formatError('本地数据加载失败: ' + error.message, 'LOCAL_LOAD_ERROR')
     }
+
+    const result = await refreshDoc(key)
+    if (result.ok) return result.value
+    return formatError(result.message || '数据不存在', result.code || 'DATA_NOT_FOUND')
   },
 
+  /**
+   * 显式从远端刷新（供 socket 事件、切换日期、编辑前校验使用）。
+   * 与 loadData 的区别：即使本地有值也会去问一次版本。
+   */
+  refreshData: async (key) => {
+    return refreshDoc(key)
+  },
+
+  /**
+   * 保存：写本地 + 入待发件箱，立即返回。上传由 uploader 独占，不在交互路径上。
+   */
   saveData: async (key, data) => {
-    const provider = getSetting('server.provider')
-
-    // 严格模式：仅云端（不访问本地）
-    if (provider === 'kv-server' || provider === 'classworkscloud') {
-      if (!networkStatus.isOnline()) {
-        return formatError('网络不可用', 'NETWORK_OFFLINE')
-      }
-      try {
-        const result = await rmwWriteServer(key, data)
-        if (result && result.success !== false) {
-          networkStatus.noteRequestSuccess()
-          // 检查并通知冲突
-          if (result.conflicts && result.conflicts.length > 0) {
-            notifyRmwConflict(key, result.conflicts, data, result.serverOriginal)
-          }
-          return { success: true, source: 'cloud' }
-        }
-
-        // 该模式没有本地副本：确认无法写入时把数据暂存在本页，避免用户输入直接丢失。
-        // 只暂存可重试的失败；401/403 这类确定性拒绝入暂存只会永远补写不上。
-        const retryable = result?.error?.retryable === true
-        if (retryable) {
-          networkStatus.noteRequestFailure()
-          spoolWrite(key, data)
-          return formatError(
-            '云端保存失败，内容已暂存于本页，联网后自动补写',
-            'SERVER_SAVE_ERROR',
-            {
-              retryable: true,
-              spooled: true,
-            },
-          )
-        }
-        return formatError(
-          result?.error?.message || '云端保存失败',
-          result?.error?.code || 'SERVER_SAVE_ERROR',
-        )
-      } catch (error) {
-        networkStatus.noteRequestFailure()
-        spoolWrite(key, data)
-        return formatError(
-          '云端保存失败，内容已暂存于本页，联网后自动补写：' + error.message,
-          'SERVER_SAVE_ERROR',
-          { retryable: true, spooled: true },
-        )
-      }
-    }
-
-    // 双模式：云端和本地都存储完整数据
-    if (isDualMode(provider)) {
-      if (networkStatus.isOnline()) {
-        try {
-          const [localResult, serverResult] = await Promise.all([
-            kvLocalProvider.saveData(key, data),
-            rmwWriteServer(key, data),
-          ])
-
-          const localOk = localResult && localResult.success !== false
-          const serverOk = serverResult && serverResult.success !== false
-
-          if (serverOk) {
-            networkStatus.noteRequestSuccess()
-          }
-
-          if (serverOk && localOk) {
-            await kvLocalProvider.removeKeyFromOfflineQueue(key).catch(() => {})
-            clearLocalWriteFailure(key)
-            // 检查并通知冲突
-            if (serverResult.conflicts && serverResult.conflicts.length > 0) {
-              notifyRmwConflict(key, serverResult.conflicts, data, serverResult.serverOriginal)
-            }
-            return { success: true, source: 'dual' }
-          }
-
-          if (serverOk) {
-            // 云端已成功、本地失败：先原地重试一次（IndexedDB 失败常是瞬时/配额问题）
-            const retryLocal = await kvLocalProvider.saveData(key, data).catch(() => null)
-            if (retryLocal && retryLocal.success !== false) {
-              await kvLocalProvider.removeKeyFromOfflineQueue(key).catch(() => {})
-              clearLocalWriteFailure(key)
-              if (serverResult.conflicts && serverResult.conflicts.length > 0) {
-                notifyRmwConflict(key, serverResult.conflicts, data, serverResult.serverOriginal)
-              }
-              return { success: true, source: 'dual', localRetried: true }
-            }
-
-            // 重试仍失败 → 登记（设置页可见），但不做应用内通知（遵守自动保存不通知的约定）
-            recordLocalWriteFailure(key)
-            // 检查并通知冲突
-            if (serverResult.conflicts && serverResult.conflicts.length > 0) {
-              notifyRmwConflict(key, serverResult.conflicts, data, serverResult.serverOriginal)
-            }
-            // 本地写失败（IndexedDB 异常等）不再静默：数据在云端是安全的，
-            // 但本地副本已过期，必须让上层可见（localFailed 由调用方决定如何提示）
-            return { success: true, source: 'cloud', localFailed: true }
-          }
-
-          if (localOk) {
-            await kvLocalProvider.addToOfflineQueue(key).catch(() => {})
-            backgroundSync.scheduleImmediate()
-            // 产品要求：**云端写入失败 + 本地写入成功 → 立即把整个应用标记为离线**。
-            // 目的：立刻切到「离线：仅本地 + 入队」快路径，后续保存不必每次都为云端失败等满超时，
-            // 同时让离线横幅明确告知"数据已保存到本地"。恢复交给心跳（≤30s，一次成功即恢复）。
-            // 例外说明：读取失败（loadData）不走这条路，只记证据，避免一次读故障就宣告离线。
-            networkStatus.markServerUnreachable()
-            return { success: true, source: 'local', serverFailed: true }
-          }
-
-          return formatError('保存失败：云端和本地均不可用', 'SAVE_FAILED', { retryable: true })
-        } catch (error) {
-          networkStatus.noteRequestFailure()
-          try {
-            const localResult = await kvLocalProvider.saveData(key, data)
-            if (localResult && localResult.success !== false) {
-              await kvLocalProvider.addToOfflineQueue(key).catch(() => {})
-              backgroundSync.scheduleImmediate()
-              // 与上一分支同义：云端写入抛错 + 本地写入成功 → 立即标记离线，切本地优先快路径
-              networkStatus.markServerUnreachable()
-              return { success: true, source: 'local', serverFailed: true }
-            }
-          } catch (e) {
-            console.warn('本地数据保存失败:', e)
-          }
-          return formatError('保存失败: ' + error.message, 'SAVE_ERROR')
-        }
-      } else {
-        // 离线时：仅保存到本地，加入离线队列
-        try {
-          const localResult = await kvLocalProvider.saveData(key, data)
-          if (localResult && localResult.success !== false) {
-            await kvLocalProvider.addToOfflineQueue(key).catch(() => {})
-            backgroundSync.scheduleImmediate()
-            return { success: true, source: 'local-offline' }
-          }
-          return formatError('本地保存失败', 'LOCAL_SAVE_ERROR')
-        } catch (error) {
-          return formatError('本地保存失败: ' + error.message, 'LOCAL_SAVE_ERROR')
-        }
-      }
-    }
-
-    // 默认：本地模式
     try {
-      const result = await kvLocalProvider.saveData(key, data)
-      if (result && result.success !== false) {
-        return { success: true, source: 'local' }
-      }
-      return formatError('本地保存失败', 'LOCAL_SAVE_ERROR')
+      const { changed } = await repo.commitDoc(key, data)
+      if (changed) uploader.kick()
+      return { success: true, source: 'local', changed }
     } catch (error) {
-      return formatError('本地保存失败: ' + error.message, 'LOCAL_SAVE_ERROR')
+      return formatError('保存失败: ' + error.message, 'LOCAL_SAVE_ERROR')
     }
   },
 
-  loadKeys: async (options = {}) => {
-    const provider = getSetting('server.provider')
-    const isDual = isDualMode(provider)
-    const isCloudOnly = provider === 'kv-server' || provider === 'classworkscloud'
-    const useServer = isDual || isCloudOnly
-
-    if (useServer && isDual) {
-      const [cloudResult, localResult] = await Promise.all([
-        kvServerProvider.loadKeys(options).catch(() => null),
-        kvLocalProvider.loadKeys(options).catch(() => null),
-      ])
-
-      const cloudKeys = cloudResult?.keys || []
-      const localKeys = localResult?.keys || []
-      const allKeys = [...new Set([...cloudKeys, ...localKeys])]
-
-      return { keys: allKeys, total_rows: allKeys.length }
+  /**
+   * 把某个本地文档标记为「显式覆盖云端」并排队（供「从本地迁移」使用）。
+   * @param {string} key
+   */
+  async enqueueUpload(key) {
+    try {
+      return await repo.enqueueForce(key)
+    } catch (error) {
+      console.warn('加入上传队列失败:', error)
+      return false
     }
+  },
 
-    if (useServer) {
-      return kvServerProvider.loadKeys(options)
-    }
-    return kvLocalProvider.loadKeys(options)
+  loadKeys: async () => {
+    // 键目录只用于管理页展示：本地键立即可用，不触网
+    const localKeys = await listLocalKeys().catch(() => [])
+    return { keys: localKeys, total_rows: localKeys.length }
   },
 
   async getKeyCloudUrl(key, options = {}) {
-    const { migrateFromLocal = true, autoConfigureCloud = true } = options
-
+    const { autoConfigureCloud = true } = options
     try {
       const provider = getSetting('server.provider')
       let serverUrl
-
       if (provider === 'classworkscloud' || provider === 'dual-cloud') {
         serverUrl = getEffectiveServerUrl()
       } else {
@@ -582,23 +267,15 @@ export default {
 
       if (!serverUrl || !machineId) {
         if (autoConfigureCloud) {
-          const classworksCloudDefaults = {
-            'server.domain':
-              import.meta.env.VITE_DEFAULT_KV_SERVER || 'https://kv-service.houlang.cloud',
-            'server.siteKey': '',
-          }
-
           if (!serverUrl) {
-            setSetting('server.domain', classworksCloudDefaults['server.domain'])
-            serverUrl = classworksCloudDefaults['server.domain']
+            serverUrl = import.meta.env.VITE_DEFAULT_KV_SERVER || 'https://kv-service.houlang.cloud'
+            setSetting('server.domain', serverUrl)
             configured = true
           }
-
           if (!siteKey) {
-            setSetting('server.siteKey', classworksCloudDefaults['server.siteKey'])
-            siteKey = classworksCloudDefaults['server.siteKey']
+            siteKey = ''
+            setSetting('server.siteKey', siteKey)
           }
-
           setSetting('server.provider', 'classworkscloud')
           serverUrl = getEffectiveServerUrl()
         } else {
@@ -606,183 +283,146 @@ export default {
         }
       }
 
-      let migrated = false
-
-      if (migrateFromLocal) {
-        try {
-          const localData = await kvLocalProvider.loadData(key)
-
-          if (localData && localData.success !== false) {
-            const cloudData = await kvServerProvider.loadData(key)
-
-            if (cloudData && cloudData.success === false && cloudData.error?.code === 'NOT_FOUND') {
-              const saveResult = await kvServerProvider.saveData(key, localData)
-              if (saveResult && saveResult.success !== false) {
-                migrated = true
-                console.log(`已成功将键 ${key} 的数据从本地迁移到云端`)
-              }
-            }
-          }
-        } catch (error) {
-          console.warn(`迁移键 ${key} 的数据时出错:`, error)
-        }
-      }
       const authtoken = getSetting('server.kvToken')
-      let url = `${serverUrl}/kv/${key}?token=${authtoken}`
-
       return {
         success: true,
-        url,
-        migrated,
+        url: `${serverUrl}/kv/${key}?token=${authtoken}`,
+        migrated: false,
         configured,
       }
     } catch (error) {
-      console.error('获取键云端地址时出错:', error)
       return formatError(error.message || '获取键云端地址失败', 'CLOUD_URL_ERROR')
     }
   },
 
+  /**
+   * 把云端所有键拉一遍到本地。
+   * 新模型下这只是「重建缓存 + 建立版本基线」，不涉及上传。
+   */
   async syncAllToLocal() {
-    const provider = getSetting('server.provider')
-    const useServer =
-      provider === 'kv-server' ||
-      provider === 'classworkscloud' ||
-      provider === 'dual-cloud' ||
-      provider === 'dual-server'
-    if (!useServer) {
-      return formatError('当前不是云端模式', 'CONFIG_ERROR')
-    }
+    if (isLocalOnly()) return formatError('当前不是云端模式', 'CONFIG_ERROR')
+    if (!networkStatus.isBrowserOnline()) return formatError('网络不可用', 'NETWORK_OFFLINE')
 
-    const keysResult = await loadAllKeys((opts) => kvServerProvider.loadKeys(opts))
-    if (!keysResult) {
-      return formatError('获取云端键列表失败', 'SYNC_ERROR')
-    }
-
-    const total = keysResult.keys.length
+    let skip = 0
+    let total = 0
     let synced = 0
     let failed = 0
     const failedKeys = []
 
-    await runWithConcurrency(keysResult.keys, SYNC_CONCURRENCY, async (key) => {
-      try {
-        const data = await kvServerProvider.loadData(key)
-        if (data && data.success !== false) {
-          const localData = await kvLocalProvider.loadData(key).catch(() => null)
-          if (
-            localData &&
-            localData.success !== false &&
-            computeDataHash(localData) === computeDataHash(data)
-          ) {
-            return
-          }
-          await kvLocalProvider.saveData(key, data)
-          synced++
-        } else {
-          failed++
-          failedKeys.push(key)
-        }
-      } catch {
-        failed++
-        failedKeys.push(key)
-      }
-    })
+    try {
+      for (let page = 0; page < 200; page++) {
+        const { items, totalRows } = await kvApi.listMeta({
+          limit: 100,
+          skip,
+          sortBy: 'key',
+          sortDir: 'asc',
+        })
+        if (items.length === 0) break
+        total = totalRows || total
 
-    return { success: true, synced, failed, failedKeys, total }
-  },
-
-  async syncAllToCloud() {
-    const provider = getSetting('server.provider')
-    const useServer =
-      provider === 'kv-server' ||
-      provider === 'classworkscloud' ||
-      provider === 'dual-cloud' ||
-      provider === 'dual-server'
-    if (!useServer) {
-      return formatError('当前不是云端模式', 'CONFIG_ERROR')
-    }
-
-    const keysResult = await loadAllKeys((opts) => kvLocalProvider.loadKeys(opts))
-    if (!keysResult) {
-      return formatError('获取本地键列表失败', 'SYNC_ERROR')
-    }
-
-    const total = keysResult.keys.length
-    let synced = 0
-    let failed = 0
-    const failedKeys = []
-
-    await runWithConcurrency(keysResult.keys, SYNC_CONCURRENCY, async (key) => {
-      try {
-        const data = await kvLocalProvider.loadData(key)
-        if (data && data.success !== false) {
-          const result = await kvServerProvider.saveData(key, data)
-          if (result && result.success !== false) {
+        for (const item of items) {
+          try {
+            const value = await kvApi.getDoc(item.key)
+            await repo.applyRemote(item.key, value, item.updatedAt, true)
             synced++
-          } else {
+          } catch {
             failed++
-            failedKeys.push(key)
+            failedKeys.push(item.key)
           }
-        } else {
-          failed++
-          failedKeys.push(key)
         }
-      } catch {
-        failed++
-        failedKeys.push(key)
+
+        skip += items.length
+        if (skip >= total) break
       }
-    })
+    } catch (error) {
+      return formatError(error.message || '全量同步失败', 'SYNC_ERROR')
+    }
 
     return { success: true, synced, failed, failedKeys, total }
   },
 
-  async getSyncStatus() {
-    const provider = getSetting('server.provider')
-    const useServer =
-      provider === 'kv-server' ||
-      provider === 'classworkscloud' ||
-      provider === 'dual-cloud' ||
-      provider === 'dual-server'
+  /**
+   * 把本地待上传项推到云端，并如实汇报结果。
+   *
+   * 这里不返回「成功」除非队列真的清空了：每一条数字都来自实际上传事件与队列快照。
+   * 旧实现点一下就直接弹「同步完成」，与真实状态无关。
+   */
+  async syncAllToCloud() {
+    if (isLocalOnly()) return formatError('当前不是云端模式', 'CONFIG_ERROR')
 
-    if (!useServer) {
-      return { mode: 'local-only' }
-    }
+    const result = await uploader.drainUntilIdle({ timeoutMs: 8000 })
 
-    // 本地键列表（本地一定可用）
-    const localKeysResult = await loadAllKeys((opts) => kvLocalProvider.loadKeys(opts)).catch(
-      () => null,
-    )
-    const localKeySet = new Set(localKeysResult?.keys || [])
-
-    // 云端键列表（可能不可达）
-    const cloudKeysResult = await loadAllKeys((opts) => kvServerProvider.loadKeys(opts)).catch(
-      () => null,
-    )
-    if (!cloudKeysResult) {
+    if (result.remaining === 0) {
       return {
-        mode: 'dual',
-        cloudCount: 0,
-        localCount: localKeySet.size,
-        cloudAvailable: false,
+        success: true,
+        uploaded: result.uploaded,
+        remaining: 0,
+        conflicts: 0,
+        blocked: 0,
       }
     }
 
-    const cloudKeySet = new Set(cloudKeysResult.keys || [])
-    const onlyInCloud = [...cloudKeySet].filter((k) => !localKeySet.has(k))
-    const onlyInLocal = [...localKeySet].filter((k) => !cloudKeySet.has(k))
-    const inBoth = [...cloudKeySet].filter((k) => localKeySet.has(k))
+    const parts = []
+    if (result.uploaded) parts.push(`已上传 ${result.uploaded} 项`)
+    if (result.conflicts) parts.push(`${result.conflicts} 项冲突待你确认`)
+    if (result.blocked) parts.push(`${result.blocked} 项被云端拒绝`)
+    const waiting = Math.max(0, result.remaining - result.conflicts - result.blocked)
+    if (waiting > 0) {
+      parts.push(
+        result.offline
+          ? `${waiting} 项仍在队列（当前离线）`
+          : `${waiting} 项仍在队列，稍后自动重试`,
+      )
+    }
 
     return {
-      mode: 'dual',
-      cloudCount: cloudKeySet.size,
-      localCount: localKeySet.size,
-      synced: inBoth.length,
-      onlyInCloud: onlyInCloud.length,
-      onlyInLocal: onlyInLocal.length,
-      cloudAvailable: true,
+      success: false,
+      uploaded: result.uploaded,
+      remaining: result.remaining,
+      conflicts: result.conflicts,
+      blocked: result.blocked,
+      error: { code: 'SYNC_INCOMPLETE', message: parts.join('；') || '仍有内容未上传' },
+    }
+  },
+
+  /**
+   * @param {{includeCloudCount?:boolean}} [options] 管理页需要云端总数时再发那一次请求，
+   *        同步卡片只是看队列，不必为此多打一次接口。
+   */
+  async getSyncStatus(options = {}) {
+    if (isLocalOnly()) return { mode: 'local-only' }
+    const summary = await repo.getSyncSummary()
+    const localCount = (await listLocalKeys().catch(() => [])).length
+
+    let cloudCount = null
+    if (options.includeCloudCount && networkStatus.isOnline()) {
+      try {
+        const { totalRows } = await kvApi.listMeta({
+          limit: 1,
+          skip: 0,
+          sortBy: 'key',
+          sortDir: 'asc',
+        })
+        cloudCount = totalRows
+      } catch {
+        cloudCount = null
+      }
+    }
+
+    return {
+      mode: 'synced',
+      localCount,
+      cloudCount,
+      pending: summary.pending,
+      uploading: summary.uploading,
+      blocked: summary.blocked,
+      conflicts: summary.conflicts,
+      cloudAvailable: networkStatus.isServerReachable(),
     }
   },
 
   async loadStorageInfo() {
-    return kvLocalProvider.getStorageInfo()
+    const keys = await listLocalKeys().catch(() => [])
+    return { keyCount: keys.length }
   },
 }

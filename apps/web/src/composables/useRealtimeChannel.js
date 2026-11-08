@@ -74,11 +74,20 @@ export function useRealtimeChannel() {
 
       // Debounce refresh to avoid storms
       if (!debouncedRealtimeRefresh) {
-        debouncedRealtimeRefresh = debounce(async () => {
+        debouncedRealtimeRefresh = debounce(async (key) => {
           // 保护未保存修改：本地存在未同步修改、弹窗打开或加载中时跳过自动刷新，
           // 避免远端更新静默覆盖本地正在编辑的数据（与 useAutoRefresh 的 shouldSkipRefresh 保持同一策略）
           if (ctx.shouldSkipRefresh && ctx.shouldSkipRefresh()) {
             return
+          }
+          // L1：读路径是本地优先，socket 事件只负责「让本地那份变新」。
+          // 必须先向云端刷新这个 key，再读本地，否则 downloadData 只会读回旧缓存。
+          if (key && typeof ctx.refreshData === 'function') {
+            try {
+              await ctx.refreshData(key)
+            } catch (e) {
+              console.warn('刷新远端变更失败:', e)
+            }
           }
           const boardData = ctx.getBoardData()
           // toRaw 解出 Vue reactive 的原始对象：structuredClone 无法克隆 reactive 代理

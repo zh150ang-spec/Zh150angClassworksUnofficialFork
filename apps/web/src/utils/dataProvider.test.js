@@ -1,282 +1,249 @@
+/**
+ * 门面层的契约测试。
+ *
+ * 这里守的是 L1 的三条语义：
+ * 1. 本地命中不触网（这是「点开一科立刻能看」的前提）；
+ * 2. 本地缺失才等远端，且失败不能被折叠成「数据不存在」；
+ * 3. 保存只写本地并把上传交给 uploader，绝不在交互路径上等网络。
+ */
+
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 
-// 这一组用例守护两个不变量：
-// 1. 错误码保真：只有确证的 NOT_FOUND 才能变成「数据不存在」；
-// 2. 全局离线状态只由心跳决定：单次业务失败不得把整个应用翻成离线。
-
 vi.mock('@/utils/settings', () => ({
-  getSetting: vi.fn(),
+  getSetting: vi.fn((key) => {
+    if (key === 'server.provider') return 'dual-cloud'
+    return ''
+  }),
   setSetting: vi.fn(),
 }))
 
 vi.mock('@/utils/serverRotation', () => ({
-  getEffectiveServerUrl: vi.fn(() => 'https://kv.example.com'),
-  tryWithRotation: vi.fn(),
-  isRotationEnabled: vi.fn(() => false),
+  getEffectiveServerUrl: () => 'https://kv.example.com',
 }))
 
-vi.mock('@/utils/providers/kvLocalProvider', () => ({
-  kvLocalProvider: {
-    loadData: vi.fn(),
-    saveData: vi.fn(),
-    loadKeys: vi.fn(),
-    addToOfflineQueue: vi.fn(),
-    removeKeyFromOfflineQueue: vi.fn(),
-    removeFromOfflineQueue: vi.fn(),
-    getOfflineQueue: vi.fn(),
-    getOfflineQueueCount: vi.fn(),
+vi.mock('@/utils/networkStatus', () => ({
+  networkStatus: {
+    isBrowserOnline: vi.fn(() => true),
+    isServerReachable: vi.fn(() => true),
+    getEffectiveStatus: vi.fn(() => ({ browserOnline: true, serverReachable: true })),
   },
 }))
 
-vi.mock('@/utils/providers/kvServerProvider', () => ({
-  kvServerProvider: {
-    loadData: vi.fn(),
-    saveData: vi.fn(),
-    loadKeys: vi.fn(),
+vi.mock('@/sync/uploader', () => ({
+  kick: vi.fn(),
+  setReadOnly: vi.fn(),
+  forceDrainNow: vi.fn(async () => {}),
+  drainUntilIdle: vi.fn(async () => ({
+    uploaded: 0,
+    remaining: 0,
+    pending: 0,
+    blocked: 0,
+    conflicts: 0,
+    timedOut: false,
+    offline: false,
+  })),
+}))
+
+vi.mock('@/data/documentRepository', () => ({
+  readDoc: vi.fn(),
+  listLocalKeys: vi.fn(async () => []),
+  commitDoc: vi.fn(async () => ({ changed: true, queued: true })),
+  applyRemote: vi.fn(async () => ({ applied: true })),
+  getSyncSummary: vi.fn(async () => ({
+    pending: 0,
+    uploading: 0,
+    blocked: 0,
+    conflicts: 0,
+    total: 0,
+  })),
+}))
+
+vi.mock('@/sync/kvApi', () => ({
+  kvApi: {
+    getDocMeta: vi.fn(),
+    getDoc: vi.fn(),
+    listMeta: vi.fn(async () => ({ items: [], totalRows: 0 })),
   },
 }))
 
-vi.mock('@/utils/rmw', () => ({
-  rmwWriteServer: vi.fn(),
-  computeDataHash: (data) => JSON.stringify(data),
+vi.mock('@/sync/syncNotifier', () => ({
+  notifyConflict: vi.fn(async () => {}),
+  initSyncNotifier: vi.fn(),
 }))
 
-vi.mock('@/utils/backgroundSync', () => ({
-  default: { scheduleImmediate: vi.fn() },
-}))
-
-vi.mock('@/utils/message', () => ({
-  default: { warning: vi.fn(), success: vi.fn(), error: vi.fn(), info: vi.fn() },
-}))
-
-const { getSetting } = await import('@/utils/settings')
-const { kvLocalProvider } = await import('@/utils/providers/kvLocalProvider')
-const { kvServerProvider } = await import('@/utils/providers/kvServerProvider')
-const { rmwWriteServer } = await import('@/utils/rmw')
-const backgroundSync = (await import('@/utils/backgroundSync')).default
-const dataProvider = (await import('@/utils/dataProvider')).default
+const repo = await import('@/data/documentRepository')
+const { kvApi } = await import('@/sync/kvApi')
 const { networkStatus } = await import('@/utils/networkStatus')
-const { getSpooledCount, clearSpool } = await import('@/utils/pendingWriteSpool')
+const uploader = await import('@/sync/uploader')
+const dataProvider = (await import('@/utils/dataProvider')).default
 
-const notFound = () => ({ success: false, error: { code: 'NOT_FOUND', message: '数据不存在' } })
-const networkError = () => ({
-  success: false,
-  error: { code: 'NETWORK_ERROR', message: '服务器连接失败', retryable: true },
+let store
+
+beforeEach(() => {
+  vi.clearAllMocks()
+  store = new Map()
+  repo.readDoc.mockImplementation(async (key) =>
+    store.has(key) ? { key, value: store.get(key), remoteUpdatedAt: 1234, dirty: false } : null,
+  )
+  repo.applyRemote.mockImplementation(async (key, value, _updatedAt, exists) => {
+    if (exists === false) {
+      store.delete(key)
+      return { applied: true }
+    }
+    store.set(key, value)
+    return { applied: true }
+  })
+  networkStatus.isBrowserOnline.mockReturnValue(true)
 })
 
-const useProvider = (provider) => {
-  getSetting.mockImplementation((key) => (key === 'server.provider' ? provider : undefined))
-}
+describe('loadData', () => {
+  it('本地命中直接返回，不触网', async () => {
+    store.set('board', { homework: { 语文: { content: 'P12' } } })
 
-describe('dataProvider.loadData 错误码保真', () => {
-  beforeEach(() => {
-    vi.clearAllMocks()
-    clearSpool()
-    kvLocalProvider.addToOfflineQueue.mockResolvedValue({ success: true })
-    kvLocalProvider.removeKeyFromOfflineQueue.mockResolvedValue({ success: true })
-    networkStatus.markServerReachable()
+    const result = await dataProvider.loadData('board')
+
+    expect(result).toEqual({ homework: { 语文: { content: 'P12' } } })
+    expect(kvApi.getDocMeta).not.toHaveBeenCalled()
+    expect(kvApi.getDoc).not.toHaveBeenCalled()
   })
 
-  it('云端故障时必须原样上抛错误码，不得变成「数据不存在」', async () => {
-    useProvider('classworkscloud')
-    kvServerProvider.loadData.mockResolvedValue(networkError())
+  it('本地缺失才走远端，并把结果写回本地', async () => {
+    kvApi.getDocMeta.mockResolvedValue({ updatedAt: 123 })
+    kvApi.getDoc.mockResolvedValue({ homework: {} })
+
+    const result = await dataProvider.loadData('board')
+
+    expect(result).toEqual({ homework: {} })
+    expect(store.get('board')).toEqual({ homework: {} })
+  })
+
+  it('本地版本未知（刚从旧库导入）时后台补一次版本，不阻塞返回', async () => {
+    store.set('board', { homework: {} })
+    repo.readDoc.mockResolvedValue({ key: 'board', value: { homework: {} }, remoteUpdatedAt: 0 })
+    kvApi.getDocMeta.mockResolvedValue({ updatedAt: 99 })
+    kvApi.getDoc.mockResolvedValue({ homework: {} })
+
+    const result = await dataProvider.loadData('board')
+
+    expect(result).toEqual({ homework: {} })
+    await vi.waitFor(() => expect(kvApi.getDocMeta).toHaveBeenCalledWith('board'))
+  })
+
+  it('远端确认不存在 → NOT_FOUND，而不是「加载失败」', async () => {
+    kvApi.getDocMeta.mockRejectedValue(Object.assign(new Error('不存在'), { kind: 'not_found' }))
 
     const result = await dataProvider.loadData('board')
 
     expect(result.success).toBe(false)
-    expect(result.error.code).toBe('NETWORK_ERROR')
-    // 负向：修复前 retryOperation 隐式返回 undefined，这里会变成 DATA_NOT_FOUND
-    expect(result.error.code).not.toBe('DATA_NOT_FOUND')
-  })
-
-  it('云端确认不存在时保留 NOT_FOUND', async () => {
-    useProvider('classworkscloud')
-    kvServerProvider.loadData.mockResolvedValue(notFound())
-
-    const result = await dataProvider.loadData('board')
-
     expect(result.error.code).toBe('NOT_FOUND')
-    expect(kvServerProvider.loadData).toHaveBeenCalledTimes(1)
   })
 
-  // 契约变更（L0）：数据层不再叠加第二层重试。重试只在 axios 响应拦截器里按
-  // netRetryPolicy 的预算发生（见 netRetryPolicy.test.js）。此断言的作用是防止有人
-  // 又在数据层补一层 retry —— 那会让「一次请求的最坏耗时」重新变成不可计算的乘积。
-  it('provider 层只调用一次：重试由传输层负责，不在数据层叠加', async () => {
-    useProvider('classworkscloud')
-    kvServerProvider.loadData.mockResolvedValue(networkError())
+  it('离线且本地无数据 → NETWORK_OFFLINE', async () => {
+    networkStatus.isBrowserOnline.mockReturnValue(false)
 
     const result = await dataProvider.loadData('board')
 
-    expect(kvServerProvider.loadData).toHaveBeenCalledTimes(1)
-    expect(result.error.code).toBe('NETWORK_ERROR')
-
-    vi.clearAllMocks()
-    kvServerProvider.loadData.mockResolvedValue(notFound())
-    await dataProvider.loadData('board')
-    expect(kvServerProvider.loadData).toHaveBeenCalledTimes(1)
-  })
-
-  it('传输层已耗尽（retryExhausted）时外层不再重试，避免超时被放大', async () => {
-    useProvider('classworkscloud')
-    kvServerProvider.loadData.mockResolvedValue({
-      success: false,
-      error: { code: 'NETWORK_ERROR', message: '请求超时', retryable: true, retryExhausted: true },
-    })
-
-    const result = await dataProvider.loadData('board')
-
-    expect(result.error.retryExhausted).toBe(true)
-    expect(kvServerProvider.loadData).toHaveBeenCalledTimes(1)
-  })
-
-  it('双模式：两边都确认缺失才是 NOT_FOUND，一边故障则不是', async () => {
-    useProvider('dual-cloud')
-    kvLocalProvider.loadData.mockResolvedValue(notFound())
-    kvServerProvider.loadData.mockResolvedValue(notFound())
-    const bothMissing = await dataProvider.loadData('board')
-    expect(bothMissing.error.code).toBe('NOT_FOUND')
-
-    vi.clearAllMocks()
-    kvLocalProvider.loadData.mockResolvedValue(notFound())
-    kvServerProvider.loadData.mockResolvedValue(networkError())
-    const serverBroken = await dataProvider.loadData('board')
-    expect(serverBroken.error.code).toBe('DATA_UNAVAILABLE')
-    // 负向：故障不得被上层当成「键不存在」而触发默认配置回退
-    expect(serverBroken.error.code).not.toBe('NOT_FOUND')
+    expect(result.error.code).toBe('NETWORK_OFFLINE')
   })
 })
 
-describe('dataProvider.saveData 离线状态与暂存', () => {
-  beforeEach(() => {
-    vi.clearAllMocks()
-    clearSpool()
-    dataProvider.clearLocalWriteFailures()
-    kvLocalProvider.saveData.mockResolvedValue({ success: true })
-    kvLocalProvider.addToOfflineQueue.mockResolvedValue({ success: true })
-    networkStatus.markServerReachable()
+describe('refreshData', () => {
+  it('版本未变时只读元数据，不下载正文', async () => {
+    store.set('board', { homework: {} })
+    repo.readDoc.mockResolvedValue({ key: 'board', value: { homework: {} }, remoteUpdatedAt: 500 })
+    kvApi.getDocMeta.mockResolvedValue({ updatedAt: 500 })
+
+    const result = await dataProvider.refreshData('board')
+
+    expect(result.ok).toBe(true)
+    expect(kvApi.getDoc).not.toHaveBeenCalled()
   })
 
-  it('云端成功 + 本地失败：先原地重试一次，成功则不登记', async () => {
-    useProvider('dual-cloud')
-    kvLocalProvider.saveData.mockResolvedValueOnce({
-      success: false,
-      error: { code: 'LOCAL_SAVE_ERROR' },
-    })
-    rmwWriteServer.mockResolvedValue({ success: true })
+  it('出现冲突时返回 CONFLICT_SERVER 并保留本地值', async () => {
+    repo.readDoc.mockResolvedValue({ key: 'board', value: { local: true }, remoteUpdatedAt: 1 })
+    kvApi.getDocMeta.mockResolvedValue({ updatedAt: 999 })
+    kvApi.getDoc.mockResolvedValue({ remote: true })
+    repo.applyRemote.mockResolvedValue({ conflict: true })
 
-    const result = await dataProvider.saveData('board', { homework: {} })
+    const result = await dataProvider.refreshData('board')
 
-    expect(result).toEqual({ success: true, source: 'dual', localRetried: true })
-    expect(dataProvider.getLocalWriteFailureCount()).toBe(0)
-  })
-
-  it('云端成功 + 本地重试仍失败：登记为本地副本写入异常（负向：旧实现完全静默）', async () => {
-    useProvider('dual-cloud')
-    kvLocalProvider.saveData.mockResolvedValue({
-      success: false,
-      error: { code: 'LOCAL_SAVE_ERROR' },
-    })
-    rmwWriteServer.mockResolvedValue({ success: true })
-
-    const result = await dataProvider.saveData('board', { homework: {} })
-
-    expect(result).toEqual({ success: true, source: 'cloud', localFailed: true })
-    expect(dataProvider.getLocalWriteFailureCount()).toBe(1)
-    expect(dataProvider.getLocalWriteFailures()[0].key).toBe('board')
-    expect(dataProvider.getLocalWriteFailures()[0].count).toBeGreaterThan(0)
-  })
-
-  it('云端写失败 + 本地写成功：入队重试，并把整个应用标记为离线（产品要求）', async () => {
-    useProvider('dual-cloud')
-    const unreachableSpy = vi.spyOn(networkStatus, 'markServerUnreachable')
-    rmwWriteServer.mockResolvedValue({
-      success: false,
-      error: { code: 'SERVER_READ_FAILED', message: '云端读取失败', retryable: true },
-    })
-
-    const result = await dataProvider.saveData('board', { homework: {} })
-
-    expect(result).toEqual({ success: true, source: 'local', serverFailed: true })
-    expect(kvLocalProvider.addToOfflineQueue).toHaveBeenCalledWith('board')
-    expect(backgroundSync.scheduleImmediate).toHaveBeenCalled()
-    // 写入失败 + 本地成功 = 立刻离线：后续保存走本地快路径，横幅告知"已保存到本地"
-    expect(unreachableSpy).toHaveBeenCalled()
-    expect(networkStatus.isServerReachable()).toBe(false)
-    expect(networkStatus.isOnline()).toBe(false)
-  })
-
-  it('云端写抛错 + 本地写成功：同样标记离线（异常兜底分支）', async () => {
-    useProvider('dual-cloud')
-    const unreachableSpy = vi.spyOn(networkStatus, 'markServerUnreachable')
-    rmwWriteServer.mockRejectedValue(new Error('boom'))
-
-    const result = await dataProvider.saveData('board', { homework: {} })
-
-    expect(result).toEqual({ success: true, source: 'local', serverFailed: true })
-    expect(unreachableSpy).toHaveBeenCalled()
-    expect(networkStatus.isOnline()).toBe(false)
-  })
-
-  it('云端单存储：可重试失败时暂存于本页并明确告知', async () => {
-    useProvider('classworkscloud')
-    rmwWriteServer.mockResolvedValue({
-      success: false,
-      error: { code: 'SERVER_SAVE_ERROR', message: '保存失败', retryable: true },
-    })
-
-    const result = await dataProvider.saveData('board', { homework: { a: 1 } })
-
-    expect(result.success).toBe(false)
-    expect(result.error.spooled).toBe(true)
-    expect(getSpooledCount()).toBe(1)
-  })
-
-  it('云端单存储：确定性拒绝（401）不入暂存', async () => {
-    useProvider('classworkscloud')
-    rmwWriteServer.mockResolvedValue({
-      success: false,
-      error: { code: 'UNAUTHORIZED', message: '认证失败', retryable: false },
-    })
-
-    const result = await dataProvider.saveData('board', { homework: { a: 1 } })
-
-    expect(result.success).toBe(false)
-    expect(result.error.code).toBe('UNAUTHORIZED')
-    expect(getSpooledCount()).toBe(0)
+    expect(result.ok).toBe(false)
+    expect(result.error.code).toBe('CONFLICT_SERVER')
+    expect(result.value).toEqual({ local: true })
   })
 })
 
-describe('useConfigDefaults 缺失判定', () => {
-  it('云端故障不得被当成「键不存在」', async () => {
-    useProvider('classworkscloud')
-    kvServerProvider.loadData.mockResolvedValue(networkError())
-    const { useConfigDefaults } = await import('@/composables/useConfigDefaults')
-    const applyDefault = vi.fn()
-    const { loadConfig } = useConfigDefaults({
-      configKey: 'classworks-config-subject',
-      kind: 'array',
-    })
+describe('saveData', () => {
+  it('只写本地并入队，立即返回，不等待网络', async () => {
+    const result = await dataProvider.saveData('board', { homework: {} })
 
-    const outcome = await loadConfig({ applyLoaded: vi.fn(), applyDefault })
-
-    expect(outcome.result).toBe('error')
-    expect(applyDefault).not.toHaveBeenCalled()
+    expect(result).toEqual({ success: true, source: 'local', changed: true })
+    expect(repo.commitDoc).toHaveBeenCalledWith('board', { homework: {} })
+    expect(uploader.kick).toHaveBeenCalled()
+    expect(kvApi.getDoc).not.toHaveBeenCalled()
+    expect(kvApi.getDocMeta).not.toHaveBeenCalled()
   })
 
-  it('确证缺失（NOT_FOUND）时才回退默认配置', async () => {
-    useProvider('classworkscloud')
-    kvServerProvider.loadData.mockResolvedValue(notFound())
-    const { useConfigDefaults } = await import('@/composables/useConfigDefaults')
-    const applyDefault = vi.fn()
-    const { loadConfig } = useConfigDefaults({
-      configKey: 'classworks-config-subject',
-      kind: 'array',
+  it('内容没变时不唤醒上传', async () => {
+    repo.commitDoc.mockResolvedValue({ changed: false, queued: false })
+
+    await dataProvider.saveData('board', { homework: {} })
+
+    expect(uploader.kick).not.toHaveBeenCalled()
+  })
+})
+
+describe('syncAllToCloud 汇报真实性', () => {
+  it('队列清空才返回成功', async () => {
+    uploader.drainUntilIdle.mockResolvedValue({
+      uploaded: 3,
+      remaining: 0,
+      pending: 0,
+      blocked: 0,
+      conflicts: 0,
+      timedOut: false,
+      offline: false,
     })
 
-    const outcome = await loadConfig({ applyLoaded: vi.fn(), applyDefault })
+    const result = await dataProvider.syncAllToCloud()
 
-    expect(outcome.result).toBe('default')
-    expect(applyDefault).toHaveBeenCalled()
+    expect(result.success).toBe(true)
+    expect(result.uploaded).toBe(3)
+  })
+
+  it('仍有剩余时不得报成功，并把冲突/被拒如实写进消息', async () => {
+    uploader.drainUntilIdle.mockResolvedValue({
+      uploaded: 1,
+      remaining: 4,
+      pending: 2,
+      blocked: 1,
+      conflicts: 1,
+      timedOut: false,
+      offline: false,
+    })
+
+    const result = await dataProvider.syncAllToCloud()
+
+    expect(result.success).toBe(false)
+    expect(result.error.message).toContain('冲突')
+    expect(result.error.message).toContain('被云端拒绝')
+    expect(result.error.message).toContain('仍在队列')
+  })
+
+  it('离线时明确说明未上传，而不是假装完成', async () => {
+    uploader.drainUntilIdle.mockResolvedValue({
+      uploaded: 0,
+      remaining: 2,
+      pending: 2,
+      blocked: 0,
+      conflicts: 0,
+      timedOut: false,
+      offline: true,
+    })
+
+    const result = await dataProvider.syncAllToCloud()
+
+    expect(result.success).toBe(false)
+    expect(result.error.message).toContain('离线')
   })
 })
