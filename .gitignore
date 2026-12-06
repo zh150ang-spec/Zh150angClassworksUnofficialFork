@@ -94,9 +94,8 @@ Thumbs.db
 
 # Agent / harness local directories (machine-local, never publish)
 # 这些目录同时被 Prettier 默认读取的 .gitignore 覆盖，无需在 .prettierignore 里重复。
-.dsh/
 .agents/
 .claude/
-
-# Misc
-/.trae
+.trae/
+.workbuddy/
+.uploads/

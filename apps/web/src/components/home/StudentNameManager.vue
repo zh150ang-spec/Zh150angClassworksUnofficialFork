@@ -111,6 +111,7 @@ import { getSetting, watchSettings } from '@/utils/settings'
 import { getEffectiveServerUrl } from '@/utils/serverRotation'
 import axios from '@/axios/axios'
 import dataProvider from '@/utils/dataProvider'
+import { getTokenInfo } from '@/sync/sessionService'
 
 const emit = defineEmits(['token-info-updated'])
 
@@ -151,26 +152,16 @@ const checkStudentNameStatus = async () => {
   }
 
   try {
-    const serverUrl = getEffectiveServerUrl()
-    if (!serverUrl) return
-
-    // 获取 Token 信息
-    const tokenResponse = await axios.get(`${serverUrl}/kv/_token`, {
-      headers: {
-        Authorization: `Bearer ${kvToken.value}`,
-      },
-    })
-
-    tokenInfo.value = tokenResponse.data
+    // 会话信息由 SessionService 单飞 + 缓存，避免首屏重复拉 _token
+    tokenInfo.value = await getTokenInfo()
 
     // 学生设备处理
     if (tokenInfo.value.deviceType === 'student') {
       currentStudentName.value = tokenInfo.value.note || ''
 
-      const listResponse = await axios.get(`${serverUrl}/kv/classworks-list-main`, {
-        headers: { Authorization: `Bearer ${kvToken.value}` },
-      })
-      const list = listResponse.data.value || []
+      // 走数据层读本地文档。注意 GET /kv/:key 返回的是文档本身，不是 { value: ... }，
+      // 旧代码读 listResponse.data.value 永远得到 undefined，学生名单其实一直没加载到。
+      const list = await dataProvider.loadData('classworks-list-main')
       studentList.value = Array.isArray(list) ? list : []
 
       if (studentList.value.length > 0) {
@@ -189,10 +180,7 @@ const checkStudentNameStatus = async () => {
       currentTeacherName.value = tokenInfo.value.note || ''
 
       try {
-        const listResponse = await axios.get(`${serverUrl}/kv/classworks-list-teacher`, {
-          headers: { Authorization: `Bearer ${kvToken.value}` },
-        })
-        const list = listResponse.data.value || []
+        const list = await dataProvider.loadData('classworks-list-teacher')
         teacherList.value = Array.isArray(list) ? list : []
       } catch (err) {
         // 如果列表不存在（404），初始化为空数组

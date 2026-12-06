@@ -1,6 +1,3 @@
-import axios from '@/axios/axios'
-import { HEARTBEAT_RETRY_POLICY } from '@/utils/netRetryPolicy'
-
 const listeners = new Set()
 let browserOnline = typeof navigator !== 'undefined' ? navigator.onLine : true
 let serverReachable = true
@@ -93,13 +90,20 @@ const performHeartbeat = async () => {
   if (heartbeatInFlight) return
 
   heartbeatInFlight = true
+  const controller = new AbortController()
+  const timeoutId = setTimeout(() => controller.abort(), HEARTBEAT_TIMEOUT)
   try {
-    await axios.get(heartbeatUrl, {
-      timeout: HEARTBEAT_TIMEOUT,
-      validateStatus: (status) => status >= 200 && status < 300,
-      // 心跳不重试：失败必须立刻计数，下一次 30s 心跳就是它的重试
-      metadata: { retryPolicy: HEARTBEAT_RETRY_POLICY },
+    // 用裸 fetch 而不是 axios 实例：心跳不该带 x-app-token，也不该被拦截器重试。
+    // /check 无鉴权、无限流、不查库，返回 { status, message, time }。
+    const response = await fetch(heartbeatUrl, {
+      method: 'GET',
+      signal: controller.signal,
+      cache: 'no-store',
     })
+    const data = await response.json().catch(() => null)
+    if (!response.ok || !data || data.status !== 'success') {
+      throw new Error('健康检查响应异常')
+    }
     heartbeatFailures = 0
     networkStatus.markServerReachable()
   } catch {
@@ -108,6 +112,7 @@ const performHeartbeat = async () => {
       networkStatus.markServerUnreachable()
     }
   } finally {
+    clearTimeout(timeoutId)
     heartbeatInFlight = false
   }
 }

@@ -3,7 +3,7 @@
  *
  * 历史背景：这里曾维护「主站 + 备站」两个地址、每 5 分钟一次 HEAD 探针、按延迟排序的偏好缓存。
  * 三个问题使它成为纯负担：
- *   1. 备站 kv-service.wuyuan.dev 是 CF 反代，已确认不可用，探活成功也没有业务价值；
+ *   1. 多站轮换对「唯一可用主站」没有价值，失败切换的壳保留即可；
  *   2. 探针只判 HTTP 可达，不校验响应体，CF 挑战页也会被记为「成功」；
  *   3. 探针结果会把被选中的站钉为 preferred 最长 5 分钟，一次误判就让后续所有请求先打必死站。
  *
@@ -13,8 +13,8 @@
 
 import { getSetting } from '@/utils/settings'
 
-// 官方云服务只保留唯一可用主站。备站已废弃，不再参与任何探测或回退。
-const CLASSWORKS_CLOUD_SERVERS = ['https://kv-service.houlang.cloud']
+// 官方云服务只保留唯一可用主站（2026-12-06 实机复测为可用，见 shared/constants.js）。
+const CLASSWORKS_CLOUD_SERVERS = ['https://kv-service.wuyuan.dev']
 
 /**
  * Get the list of servers to try for the given provider.

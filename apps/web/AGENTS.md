@@ -221,6 +221,7 @@ Git: push 需用户明确同意（只推 fork，绝不推 origin） / 禁止 git
 | 涉及子 Agent 协作、样式根因、跨组件改动流程                              | `docs/EXPERIENCE_RULES.md`                   |
 | 用户要求合并远程 PR 到本地定制版本                                       | `docs/PR_MERGE_GUIDE.md`                     |
 | 需要了解离线 / 同步体系（数据可达性、合并、后台同步、离线队列）          | `docs/OFFLINE_SYSTEM.md`                     |
+| 需要实施网络 / API 重写（请求分配、outbox、对账、冲突、迁移、验收）      | `docs/NETWORK_API_REWRITE_PLAN.md`           |
 | 需要了解排版系统（字体 / 字号 / 字重 / 行高 / 字距 / 渲染）              | `docs/TYPOGRAPHY.md`                         |
 | 需要了解阴影与层级系统（shadow token /z-index/elevation）                | `docs/SHADOW_LAYERING.md`                    |
 | 需要了解版本号规范（SemVer）                                             | `docs/VERSIONING.md`                         |

@@ -1,10 +1,9 @@
 import { ICON } from '@/utils/icons'
 import { ref, reactive, computed, watch, onBeforeUnmount } from 'vue'
-import axios from '@/axios/axios'
 import { getSetting } from '@/utils/settings'
-import { getEffectiveServerUrl } from '@/utils/serverRotation'
 import dataProvider from '@/utils/dataProvider'
 import backgroundSync from '@/utils/backgroundSync'
+import { getTokenInfo } from '@/sync/sessionService'
 
 /**
  * Token 显示管理 composable
@@ -85,16 +84,8 @@ export function useTokenDisplay() {
       const kvToken = getSetting('server.kvToken')
       if (!kvToken) return
 
-      const serverUrl = getEffectiveServerUrl()
-      if (!serverUrl) return
-
-      const tokenResponse = await axios.get(`${serverUrl}/kv/_token`, {
-        headers: {
-          Authorization: `Bearer ${kvToken}`,
-        },
-      })
-
-      tokenInfo.value = tokenResponse.data
+      // 会话信息由 SessionService 单飞 + 缓存：首屏多处调用只会产生一次请求
+      tokenInfo.value = await getTokenInfo()
 
       const isReadOnly = tokenInfo.value?.isReadOnly === true
       dataProvider.setReadOnlyState(isReadOnly)

@@ -19,7 +19,7 @@ import { kvApi } from '@/sync/kvApi'
 import * as uploader from '@/sync/uploader'
 import * as repo from '@/data/documentRepository'
 import { listLocalKeys, readDoc } from '@/data/documentRepository'
-import { notifyConflict } from '@/sync/syncNotifier'
+import { openConflict } from '@/sync/conflictStore'
 
 export const formatResponse = (data) => data
 
@@ -111,7 +111,7 @@ async function refreshDoc(key) {
     const current = await readDoc(key)
 
     if (outcome.conflict) {
-      notifyConflict(key).catch(() => {})
+      openConflict(key).catch(() => {})
       return {
         ...formatError('云端与本地都有改动，需要你确认保留哪一份', 'CONFLICT_SERVER'),
         ok: false,
@@ -128,7 +128,7 @@ async function refreshDoc(key) {
   }
 }
 
-export default {
+const dataProvider = {
   setReadOnlyState(isReadOnly) {
     _isReadOnly = !!isReadOnly
     uploader.setReadOnly(_isReadOnly)
@@ -244,6 +244,61 @@ export default {
     }
   },
 
+  /**
+   * 断线/隐藏后的补账：不轮询，只在「重新连上」或「页面回到前台」时跑一次。
+   *
+   * 只取最近变化的一小段元数据（一次请求），逐键与本地记录的版本比较，仅对真正变过的
+   * 键发一次正文请求。socket 正常时根本不会走到这里；它是「事件丢了」的兜底，
+   * 不是周期性对账。
+   *
+   * @param {{limit?:number}} [options]
+   */
+  async catchUp(options = {}) {
+    if (isLocalOnly()) return { checked: 0, refreshed: 0 }
+    if (!networkStatus.isBrowserOnline()) return { checked: 0, refreshed: 0 }
+
+    const limit = options.limit || 100
+    try {
+      const { items } = await kvApi.listMeta({ limit, sortBy: 'updatedAt', sortDir: 'desc' })
+      let refreshed = 0
+      for (const item of items) {
+        const doc = await readDoc(item.key).catch(() => null)
+        if (doc && item.updatedAt && doc.remoteUpdatedAt === item.updatedAt) continue
+        const result = await refreshDoc(item.key)
+        if (result.changed) refreshed++
+      }
+      return { checked: items.length, refreshed }
+    } catch (error) {
+      return { checked: 0, refreshed: 0, error: error.message }
+    }
+  },
+
+  /**
+   * 成组读取若干键（并发 3）。
+   *
+   * 读路径是本地优先，所以组内命中的键根本不发请求；只有本地缺失的才会打网络。
+   * 主要用于「首页配置」「考勤相关」这类一次要用到好几份文档的场景，
+   * 避免调用方自己串行 await 出一串瀑布。
+   *
+   * @param {string[]} keys
+   * @returns {Promise<Record<string, *>>}
+   */
+  async loadGroup(keys = []) {
+    const result = {}
+    const CONCURRENCY = 3
+
+    for (let i = 0; i < keys.length; i += CONCURRENCY) {
+      const batch = keys.slice(i, i + CONCURRENCY)
+      const values = await Promise.all(batch.map((key) => dataProvider.loadData(key)))
+      batch.forEach((key, index) => {
+        const value = values[index]
+        if (value && value.success === false) return
+        result[key] = value
+      })
+    }
+    return result
+  },
+
   loadKeys: async () => {
     // 键目录只用于管理页展示：本地键立即可用，不触网
     const localKeys = await listLocalKeys().catch(() => [])
@@ -251,7 +306,7 @@ export default {
   },
 
   async getKeyCloudUrl(key, options = {}) {
-    const { autoConfigureCloud = true } = options
+    const { migrateFromLocal = true, autoConfigureCloud = true } = options
     try {
       const provider = getSetting('server.provider')
       let serverUrl
@@ -268,7 +323,7 @@ export default {
       if (!serverUrl || !machineId) {
         if (autoConfigureCloud) {
           if (!serverUrl) {
-            serverUrl = import.meta.env.VITE_DEFAULT_KV_SERVER || 'https://kv-service.houlang.cloud'
+            serverUrl = import.meta.env.VITE_DEFAULT_KV_SERVER || 'https://kv-service.wuyuan.dev'
             setSetting('server.domain', serverUrl)
             configured = true
           }
@@ -284,10 +339,26 @@ export default {
       }
 
       const authtoken = getSetting('server.kvToken')
+
+      // 「从本地迁移数据到云端」这个勾选以前是真的会往云端写，L1 一度被剪成了静默 no-op。
+      // 现在恢复，但走的是同一条写路径：标记为显式覆盖 → 真实上传 → 如实回报。
+      let migrated = false
+      let pendingUpload = false
+      if (migrateFromLocal) {
+        const accepted = await repo.enqueueForce(key).catch(() => false)
+        if (accepted) {
+          uploader.kick(0)
+          const push = await uploader.drainUntilIdle({ timeoutMs: 3000 })
+          migrated = push.uploaded > 0 && push.remaining === 0
+          pendingUpload = push.remaining > 0
+        }
+      }
+
       return {
         success: true,
         url: `${serverUrl}/kv/${key}?token=${authtoken}`,
-        migrated: false,
+        migrated,
+        pendingUpload,
         configured,
       }
     } catch (error) {
@@ -426,3 +497,5 @@ export default {
     return { keyCount: keys.length }
   },
 }
+
+export default dataProvider

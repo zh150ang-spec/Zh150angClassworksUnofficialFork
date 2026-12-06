@@ -408,6 +408,10 @@
                 <v-icon class="mr-1" color="success" :icon="ICON.DATABASE_ARROW_UP" />
                 数据已从本地迁移到云端
               </div>
+              <div v-if="cloudUrlResult.pendingUpload" class="mb-2">
+                <v-icon class="mr-1" color="warning" :icon="ICON.CLOUD_UPLOAD" />
+                已加入上传队列，尚未完成（离线或存在冲突），恢复后会自动重试
+              </div>
               <div v-if="cloudUrlResult.configured" class="mb-2">
                 <v-icon class="mr-1" color="info" :icon="ICON.SETTINGS" />
                 云端配置已自动设置

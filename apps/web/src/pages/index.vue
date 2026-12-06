@@ -359,6 +359,7 @@ const PwaInstallCard = defineAsyncComponent({
   delay: 200,
 })
 import dataProvider from '@/utils/dataProvider'
+import { onConflictResolved } from '@/sync/conflictStore'
 import { optimizeGridLayout } from '@/utils/gridLayout'
 import { kvLocalProvider } from '@/utils/providers/kvLocalProvider'
 import { useExamStore } from '@/stores/examStore'
@@ -864,6 +865,12 @@ export default {
   },
 
   async mounted() {
+    // 冲突解决后，如果解决的正是当前看板，重新读一次本地（已被写成合并结果）
+    this._offConflictResolved = onConflictResolved((key) => {
+      if (key === 'classworks-data-' + this.state.dateString) {
+        this.downloadData()
+      }
+    })
     // 登记"是否有未保存内容"：SW 更新（会刷新页面）前据此拒绝打断用户
     this.unregisterUnsavedCheck = registerUnsavedCheck(
       () => this.state.synced === false || this.loading.upload === true,
@@ -887,6 +894,7 @@ export default {
         getBoardData: () => this.state.boardData,
         downloadData: () => this.downloadData(),
         refreshData: (key) => dataProvider.refreshData(key),
+        catchUp: () => dataProvider.catchUp(),
         shouldSkipRefresh: () => this.shouldSkipRefresh(),
         loadPersistentNotifications: () => this.loadPersistentNotifications(),
         showMessage: (type, title, content) => this.$message[type](title, content),
@@ -951,6 +959,11 @@ export default {
   },
 
   beforeUnmount() {
+    if (this._offConflictResolved) {
+      this._offConflictResolved()
+      this._offConflictResolved = null
+    }
+
     if (this.unwatchSettings) {
       this.unwatchSettings()
     }
@@ -1350,14 +1363,21 @@ export default {
 
     async loadConfig() {
       try {
-        const response = await dataProvider.loadData('classworks-list-main')
+        // 成组读取：学生名单与科目配置一起取。读路径本地优先，命中时零请求；
+        // 未命中时并发拉取，避免「先等名单、再等科目」的瀑布。
+        const group = await dataProvider.loadGroup([
+          'classworks-list-main',
+          'classworks-config-subject',
+        ])
 
-        if (response && response.success !== false && Array.isArray(response)) {
-          this.state.studentList = response.map((student) => student.name)
-        } else if (response && response.success === false) {
-          if (response.error?.code !== 'NOT_FOUND') {
-            console.warn('加载学生列表失败:', response.error?.message)
-          }
+        const students = group['classworks-list-main']
+        if (Array.isArray(students)) {
+          this.state.studentList = students.map((student) => student.name)
+        }
+
+        const subjects = group['classworks-config-subject']
+        if (Array.isArray(subjects)) {
+          this.state.availableSubjects = subjects
         }
 
         await this.loadSubjects()

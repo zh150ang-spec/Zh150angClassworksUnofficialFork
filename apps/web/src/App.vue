@@ -28,6 +28,7 @@
       </router-view>
     </div>
     <global-message />
+    <conflict-resolution-dialog />
     <rate-limit-modal />
     <offline-indicator ref="offlineIndicator" />
     <sw-update-notification ref="swUpdateNotification" />
@@ -76,7 +77,9 @@ function getHeartbeatUrl() {
   }
 
   if (!baseUrl) return null
-  return baseUrl.replace(/\/+$/, '') + '/kv/_info'
+  // 心跳打 /check：无鉴权、无限流、不查数据库，且不经过 axios 拦截器（不会带 token、不触发预检）。
+  // 原来打 /kv/_info 有两个问题：每 30 秒一次数据库查询，且 token 失效/429 会被误判成「服务器不可达」。
+  return baseUrl.replace(/\/+$/, '') + '/check'
 }
 
 function setupHeartbeat() {

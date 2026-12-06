@@ -1,25 +1,24 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 
-// 心跳是 serverReachable 的唯一权威。这里的用例保护三个不变量：
+// 心跳是 serverReachable 的唯一权威。这里的用例保护四个不变量：
 // 1. 只有「连续 2 次」心跳失败才判离线；
 // 2. 单次业务失败（noteRequestFailure）绝不能翻转全局状态；
-// 3. 心跳必须有在途守卫，不能每 30s 叠一条挂起的请求。
+// 3. 心跳打 /check、用裸 fetch、不带任何自定义头（不触发预检、不碰 token）；
+// 4. HTTP 200 但响应体不是 status:success 也算失败——CF 挑战页正是这种形态。
 
-vi.mock('@/axios/axios', () => ({
-  default: { get: vi.fn() },
-  isOnline: () => true,
-  fetchWithOfflineCheck: vi.fn(),
-}))
+const fetchMock = vi.fn()
+vi.stubGlobal('fetch', fetchMock)
 
-const axios = (await import('@/axios/axios')).default
 const { networkStatus } = await import('@/utils/networkStatus')
 
-const HEARTBEAT_URL = 'https://kv.example.com/kv/_info'
+const HEARTBEAT_URL = 'https://kv.example.com/check'
+
+const okResponse = () => ({ ok: true, json: async () => ({ status: 'success', time: Date.now() }) })
 
 describe('networkStatus 心跳', () => {
   beforeEach(() => {
     vi.useFakeTimers()
-    axios.get.mockReset()
+    fetchMock.mockReset()
     networkStatus.stopHeartbeat()
     networkStatus.markServerReachable()
   })
@@ -30,28 +29,28 @@ describe('networkStatus 心跳', () => {
   })
 
   it('连续 2 次心跳失败才判离线（第一次不影响状态）', async () => {
-    axios.get.mockRejectedValue(new Error('Network Error'))
+    fetchMock.mockRejectedValue(new Error('Network Error'))
     networkStatus.startHeartbeat(HEARTBEAT_URL)
     await vi.advanceTimersByTimeAsync(0)
 
-    expect(axios.get).toHaveBeenCalledTimes(1)
+    expect(fetchMock).toHaveBeenCalledTimes(1)
     expect(networkStatus.isServerReachable()).toBe(true)
     expect(networkStatus.getHeartbeatFailures()).toBe(1)
 
     await vi.advanceTimersByTimeAsync(30000)
-    expect(axios.get).toHaveBeenCalledTimes(2)
+    expect(fetchMock).toHaveBeenCalledTimes(2)
     expect(networkStatus.isServerReachable()).toBe(false)
     expect(networkStatus.isOnline()).toBe(false)
   })
 
   it('心跳成功即恢复并清零失败计数', async () => {
-    axios.get.mockRejectedValue(new Error('Network Error'))
+    fetchMock.mockRejectedValue(new Error('Network Error'))
     networkStatus.startHeartbeat(HEARTBEAT_URL)
     await vi.advanceTimersByTimeAsync(0)
     await vi.advanceTimersByTimeAsync(30000)
     expect(networkStatus.isServerReachable()).toBe(false)
 
-    axios.get.mockResolvedValue({ status: 200 })
+    fetchMock.mockResolvedValue(okResponse())
     await vi.advanceTimersByTimeAsync(30000)
     expect(networkStatus.isServerReachable()).toBe(true)
     expect(networkStatus.getHeartbeatFailures()).toBe(0)
@@ -66,44 +65,33 @@ describe('networkStatus 心跳', () => {
     expect(networkStatus.getLastRequestFailureAt()).toBeGreaterThan(0)
   })
 
-  it('任意一次业务成功都把服务器判回可达', () => {
-    axios.get.mockRejectedValue(new Error('Network Error'))
+  it('任意一次业务成功都把服务器判回可达', async () => {
+    fetchMock.mockRejectedValue(new Error('Network Error'))
     networkStatus.startHeartbeat(HEARTBEAT_URL)
-    return vi.advanceTimersByTimeAsync(0).then(() =>
-      vi.advanceTimersByTimeAsync(30000).then(() => {
-        expect(networkStatus.isServerReachable()).toBe(false)
-        networkStatus.noteRequestSuccess()
-        expect(networkStatus.isServerReachable()).toBe(true)
-      }),
-    )
+    await vi.advanceTimersByTimeAsync(0)
+    await vi.advanceTimersByTimeAsync(30000)
+    expect(networkStatus.isServerReachable()).toBe(false)
+
+    networkStatus.noteRequestSuccess()
+    expect(networkStatus.isServerReachable()).toBe(true)
   })
 
-  it('心跳挂起时不再叠加新心跳（负向：修复前每 30s 增加一条挂起请求）', async () => {
-    let releaseHeartbeat
-    axios.get.mockImplementation(
-      () =>
-        new Promise((resolve) => {
-          releaseHeartbeat = resolve
-        }),
-    )
+  it('心跳使用裸 fetch：不带自定义头，因此不触发预检、不携带 token', async () => {
+    fetchMock.mockResolvedValue(okResponse())
     networkStatus.startHeartbeat(HEARTBEAT_URL)
     await vi.advanceTimersByTimeAsync(0)
-    await vi.advanceTimersByTimeAsync(30000 * 5)
 
-    expect(axios.get).toHaveBeenCalledTimes(1)
-
-    // 收尾：让挂起的心跳落地，清掉在途标志，避免污染后续用例
-    releaseHeartbeat({ status: 200 })
-    await vi.advanceTimersByTimeAsync(0)
+    const [url, init] = fetchMock.mock.calls[0]
+    expect(url).toBe(HEARTBEAT_URL)
+    expect(init.method).toBe('GET')
+    expect(init.headers).toBeUndefined()
   })
 
-  it('心跳请求显式禁止重试（maxAttempts=1），失败必须立刻计数', async () => {
-    axios.get.mockResolvedValue({ status: 200 })
+  it('HTTP 200 但响应体不健康（例如 CF 挑战页）也按失败计数', async () => {
+    fetchMock.mockResolvedValue({ ok: true, json: async () => ({ status: 'error' }) })
     networkStatus.startHeartbeat(HEARTBEAT_URL)
     await vi.advanceTimersByTimeAsync(0)
 
-    const [, config] = axios.get.mock.calls[0]
-    expect(config.metadata.retryPolicy.maxAttempts).toBe(1)
-    expect(config.timeout).toBe(5000)
+    expect(networkStatus.getHeartbeatFailures()).toBe(1)
   })
 })

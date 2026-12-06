@@ -31,8 +31,7 @@
 import { ICON } from '@/utils/icons'
 import { ref, computed, onMounted, watch } from 'vue'
 import { getSetting } from '@/utils/settings'
-import { getEffectiveServerUrl } from '@/utils/serverRotation'
-import axios from '@/axios/axios'
+import { getTokenInfo } from '@/sync/sessionService'
 
 const props = defineProps({
   autoCheck: {
@@ -76,18 +75,8 @@ const checkTokenPermission = async () => {
 
   loading.value = true
   try {
-    const serverUrl = getEffectiveServerUrl()
-    if (!serverUrl) return
-
-    const response = await axios.get(`${serverUrl}/kv/_token`, {
-      headers: {
-        Authorization: `Bearer ${kvToken}`,
-      },
-    })
-
-    if (response.data) {
-      tokenInfo.value = response.data
-    }
+    // 会话信息由 SessionService 单飞 + 缓存，避免首屏多处各拉一次 _token
+    tokenInfo.value = await getTokenInfo()
   } catch (err) {
     console.error('获取 Token 信息失败:', err)
   } finally {

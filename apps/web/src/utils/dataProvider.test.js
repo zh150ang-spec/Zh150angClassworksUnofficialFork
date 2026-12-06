@@ -66,9 +66,8 @@ vi.mock('@/sync/kvApi', () => ({
   },
 }))
 
-vi.mock('@/sync/syncNotifier', () => ({
-  notifyConflict: vi.fn(async () => {}),
-  initSyncNotifier: vi.fn(),
+vi.mock('@/sync/conflictStore', () => ({
+  openConflict: vi.fn(async () => {}),
 }))
 
 const repo = await import('@/data/documentRepository')

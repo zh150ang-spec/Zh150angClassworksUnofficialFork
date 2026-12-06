@@ -43,6 +43,16 @@ function toMillis(value) {
 }
 
 export const kvApi = {
+  /** 设备/令牌信息：`_token`。只应由 SessionService 调用，组件不要直连。 */
+  async getTokenInfo() {
+    const res = await request({
+      url: `${origin()}/kv/_token`,
+      method: 'GET',
+      headers: headers(),
+    })
+    return res.data ?? null
+  },
+
   /** @returns {Promise<*|null>} */
   async getDoc(key) {
     const res = await request({

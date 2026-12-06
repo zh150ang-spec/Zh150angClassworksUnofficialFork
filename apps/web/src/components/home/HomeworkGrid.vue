@@ -237,7 +237,7 @@ import HitokotoCard from '@/components/home/HitokotoCard.vue'
 import TimeCard from '@/components/home/TimeCard.vue'
 import ConciseExamCard from '@/components/home/ConciseExamCard.vue'
 import { getSetting } from '@/utils/settings.js'
-import { getEffectiveServerUrl } from '@/utils/serverRotation'
+import { getTokenInfo } from '@/sync/sessionService'
 
 export default {
   name: 'HomeworkGrid',
@@ -384,25 +384,15 @@ export default {
           const token = getSetting('server.kvToken')
 
           if (token) {
-            // 通过API获取token信息来判断是否只读
-            const { default: axios } = await import('@/axios/axios')
-            const serverUrl = getEffectiveServerUrl()
-
-            if (serverUrl) {
-              try {
-                const tokenResponse = await axios.get(`${serverUrl}/kv/_token`, {
-                  headers: {
-                    Authorization: `Bearer ${token}`,
-                  },
-                })
-
-                if (tokenResponse.data && typeof tokenResponse.data.isReadOnly !== 'undefined') {
-                  this.isReadOnlyToken = tokenResponse.data.isReadOnly
-                }
-              } catch (err) {
-                // 安全日志：仅记录 message 和 status，避免泄漏 error.config.headers 中的 Authorization Bearer token
-                console.error('获取Token信息失败:', err.message, err.response?.status)
+            // 会话信息由 SessionService 单飞 + 缓存，避免首屏重复拉 _token
+            try {
+              const info = await getTokenInfo()
+              if (info && typeof info.isReadOnly !== 'undefined') {
+                this.isReadOnlyToken = info.isReadOnly
               }
+            } catch (err) {
+              // 安全日志：仅记录 message 与状态
+              console.error('获取Token信息失败:', err.message, err.response?.status)
             }
           }
         }

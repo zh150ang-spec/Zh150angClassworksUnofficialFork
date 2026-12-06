@@ -50,6 +50,7 @@ export function useRealtimeChannel() {
   let $offKvChanged = null
   let $offConnect = null
   let $offDeviceEvent = null
+  let $offVisibility = null
   let deviceEventHandler = null
 
   const setRealtimeContext = (context) => {
@@ -70,7 +71,35 @@ export function useRealtimeChannel() {
       joinToken(token)
 
       // Re-join on reconnect
-      $offConnect = onSocketConnect(() => joinToken(token))
+      // 首次连接不做补账（本地可能持有从旧库导入的版本未知文档，会变成一次全量拉取）；
+      // 只有「断过再连上」才补，因为那段时间的推送确实收不到。
+      let hasConnected = false
+      let lastCatchUpAt = 0
+      const runCatchUp = () => {
+        if (typeof ctx.catchUp !== 'function') return
+        if (Date.now() - lastCatchUpAt < 60000) return
+        lastCatchUpAt = Date.now()
+        ctx.catchUp().catch(() => {})
+      }
+
+      $offConnect = onSocketConnect(() => {
+        joinToken(token)
+        if (hasConnected) runCatchUp()
+        hasConnected = true
+      })
+
+      // 页面从后台回到前台时补一次：隐藏期间 socket 仍在，但浏览器可能已冻结该页的定时器，
+      // 事件是否收全无法保证。只补一次、有 60 秒间隔，不构成轮询。
+      const onVisibilityChange = () => {
+        if (typeof document === 'undefined') return
+        if (document.visibilityState !== 'visible') return
+        if (!hasConnected) return
+        runCatchUp()
+      }
+      if (typeof document !== 'undefined') {
+        document.addEventListener('visibilitychange', onVisibilityChange)
+      }
+      $offVisibility = () => document.removeEventListener('visibilitychange', onVisibilityChange)
 
       // Debounce refresh to avoid storms
       if (!debouncedRealtimeRefresh) {
@@ -195,6 +224,10 @@ export function useRealtimeChannel() {
       if ($offConnect && typeof $offConnect === 'function') {
         $offConnect()
         $offConnect = null
+      }
+      if ($offVisibility) {
+        $offVisibility()
+        $offVisibility = null
       }
     } catch (e) {
       console.warn('实时频道清理失败', e)

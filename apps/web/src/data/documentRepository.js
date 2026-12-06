@@ -463,6 +463,58 @@ export async function resolveWithLocal(key) {
   return true
 }
 
+/** 冲突决议：以合并结果为准（自动合并部分已由纯函数算好，用户只决定冲突项） */
+export async function resolveWithMerge(key, mergedValue) {
+  await ensureMigrated()
+  const db = await getDb()
+  const partition = getPartition()
+  const id = recordId(partition, key)
+  const plain = toPlain(mergedValue)
+
+  const tx = db.transaction(['documents', 'outbox', 'conflicts'], 'readwrite')
+  const conflicts = tx.objectStore('conflicts')
+  const conflict = await conflicts.get(id)
+  if (!conflict) {
+    await tx.done
+    return false
+  }
+
+  const doc = await tx.objectStore('documents').get(id)
+  if (doc) {
+    await tx.objectStore('documents').put({
+      ...doc,
+      value: plain,
+      remoteUpdatedAt: conflict.remoteUpdatedAt,
+      dirty: true,
+      updatedAt: Date.now(),
+    })
+  }
+
+  const pending = await tx.objectStore('outbox').get(id)
+  await tx.objectStore('outbox').put({
+    id,
+    partition,
+    key,
+    desired: plain,
+    // 合并结果是以「本次读到的云端值」为基线算出来的，所以 base 就是它
+    base: conflict.remote,
+    baseUpdatedAt: conflict.remoteUpdatedAt,
+    opId: pending?.opId || newOpId(),
+    seq: (pending?.seq || 0) + 1,
+    state: 'pending',
+    attempts: 0,
+    nextAttemptAt: 0,
+    force: false,
+    lastError: null,
+    createdAt: pending?.createdAt || Date.now(),
+    updatedAt: Date.now(),
+  })
+
+  await conflicts.delete(id)
+  await tx.done
+  return true
+}
+
 /** 待同步统计（状态指示器用） */
 export async function getSyncSummary() {
   const db = await getDb()
