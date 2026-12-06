@@ -51,7 +51,7 @@ jobs:
     runs-on: ubuntu-latest
     env:
       VITE_APP_ID:
-      VITE_DEFAULT_KV_SERVER: https://kv-service.houlang.cloud
+      VITE_DEFAULT_KV_SERVER: https://kv-service.wuyuan.dev
       VITE_DEFAULT_AUTH_SERVER: https://kv.houlang.cloud
     steps:
       - uses: actions/checkout@v4
