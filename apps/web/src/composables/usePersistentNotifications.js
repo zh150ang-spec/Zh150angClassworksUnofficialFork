@@ -1,5 +1,6 @@
 import { ref, computed } from 'vue'
 import dataProvider from '@/utils/dataProvider'
+import { needsCloudSetup } from '@/utils/cloudConfig'
 import { formatTime } from '@/utils/dateUtils'
 
 /**
@@ -25,6 +26,8 @@ export function usePersistentNotifications() {
   })
 
   const loadPersistentNotifications = async () => {
+    // 云端未完成配置（首次启动）时不触网；配置完成后由首页重新调用
+    if (needsCloudSetup()) return
     try {
       const res = await dataProvider.loadData('notification-list')
       if (res && Array.isArray(res)) {

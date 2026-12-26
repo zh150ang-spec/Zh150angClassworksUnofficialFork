@@ -305,6 +305,7 @@ import ChatWidget from '@/components/home/ChatWidget.vue'
 import EventSender from '@/components/system/EventSender.vue'
 import { on as socketOn } from '@/utils/socketClient'
 import dataProvider from '@/utils/dataProvider'
+import { needsCloudSetup } from '@/utils/cloudConfig'
 import { formatTime } from '@/utils/dateUtils'
 
 export default {
@@ -615,6 +616,8 @@ export default {
     },
 
     async loadPersistentNotifications() {
+      // 云端尚未完成配置（首次启动）：不触网
+      if (needsCloudSetup()) return
       try {
         const res = await dataProvider.loadData('notification-list')
         if (res && Array.isArray(res)) {

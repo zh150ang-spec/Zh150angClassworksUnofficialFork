@@ -297,7 +297,6 @@
 <script>
 import { ICON } from '@/utils/icons'
 import { defineAsyncComponent, toRaw } from 'vue'
-import AsyncLoadingPlaceholder from '@/components/common/AsyncLoadingPlaceholder.vue'
 
 // ===== 首屏核心组件（同步加载）=====
 import HomeworkGrid from '@/components/home/HomeworkGrid.vue'
@@ -307,9 +306,11 @@ import FloatingICP from '@/components/home/FloatingICP.vue'
 import HomeSkeleton from '@/components/home/HomeSkeleton.vue'
 
 // ===== 非首屏 / 条件渲染组件（异步懒加载）=====
+// 说明：常驻挂载的异步组件不要再配 loadingComponent。
+// 否则每个尚未加载完的 chunk 都会在正文顶部渲染一个占位转圈（有几个未加载就转几个），
+// 慢网络下会出现「一进页面就是两三个转圈」，且与真正的加载态无关。
 const MessageLog = defineAsyncComponent({
   loader: () => import('@/components/common/MessageLog.vue'),
-  loadingComponent: AsyncLoadingPlaceholder,
   delay: 200,
 })
 const RandomPicker = defineAsyncComponent({
@@ -334,7 +335,6 @@ const UafTransferDialog = defineAsyncComponent({
 })
 const InitServiceChooser = defineAsyncComponent({
   loader: () => import('@/components/system/InitServiceChooser.vue'),
-  loadingComponent: AsyncLoadingPlaceholder,
   delay: 200,
 })
 const StudentNameManager = defineAsyncComponent({
@@ -347,7 +347,6 @@ const UrgentTestDialog = defineAsyncComponent({
 })
 const AttendanceSidebar = defineAsyncComponent({
   loader: () => import('@/components/home/AttendanceSidebar.vue'),
-  loadingComponent: AsyncLoadingPlaceholder,
   delay: 200,
 })
 const AttendanceManagementDialog = defineAsyncComponent({
@@ -373,6 +372,7 @@ import {
 import { getSettingDisplayName, formatSettingValue } from '@/utils/settingsDisplay'
 import { formatDateYYYYMMDD, formatDateDisplay8Char, ensureDate } from '@/utils/dateUtils'
 import { getUrlParam } from '@/utils/urlParams'
+import { needsCloudSetup } from '@/utils/cloudConfig'
 import { decodeConfigFromBase64Url } from '@/utils/urlConfigCodec'
 import { kvServerProvider } from '@/utils/providers/kvServerProvider'
 import { useDisplay } from 'vuetify'
@@ -1088,6 +1088,8 @@ export default {
           provider === 'dual-cloud' ||
           provider === 'dual-server'
         if (!useServer) return
+        // 云端尚未配置凭据（首次启动）：不向上游 KV 发 /kv/_info，配置完成后再加载
+        if (needsCloudSetup()) return
 
         const res = await kvServerProvider.loadNamespaceInfo()
         if (res && res.success === false) return // 忽略错误
@@ -1131,6 +1133,11 @@ export default {
 
         this.state.classNumber = classNum
       }
+      // 首次启动且尚未完成云端配置：只渲染初始化引导，不发出任何云端请求。
+      // 记录待配置状态，配置完成后由 resumeAfterCloudSetup 补加载。
+      this._cloudSetupPending = needsCloudSetup()
+      if (this._cloudSetupPending) return
+
       await Promise.all([this.downloadData(), this.loadConfig()])
 
       // 考试数据不再阻塞首屏：先渲染作业板，考试列表与详情在后台加载完成后刷新卡片。
@@ -1139,6 +1146,7 @@ export default {
     },
 
     async loadExamDataInBackground() {
+      if (needsCloudSetup()) return
       try {
         await this.examStore.fetchExamList()
         // Preload details for list items to show names in dialog（并行预取）
@@ -1150,6 +1158,8 @@ export default {
     },
 
     async downloadData(forceClear = false) {
+      // 云端尚未配置：不触网（配置完成后由 resumeAfterCloudSetup 调用）
+      if (needsCloudSetup()) return
       // 已有在途请求：记录本次请求参数，待在途请求完成后自动补发一次，
       // 避免"日期切换等场景下新请求被互斥跳过"导致新日期数据不加载
       if (this.loading.download) {
@@ -1373,6 +1383,7 @@ export default {
     },
 
     async loadConfig() {
+      if (needsCloudSetup()) return
       try {
         // 成组读取：学生名单与科目配置一起取。读路径本地优先，命中时零请求；
         // 未命中时并发拉取，避免「先等名单、再等科目」的瀑布。
@@ -1398,6 +1409,7 @@ export default {
     },
 
     async loadSubjects() {
+      if (needsCloudSetup()) return
       try {
         const subjectsResponse = await dataProvider.loadData('classworks-config-subject')
         if (subjectsResponse && Array.isArray(subjectsResponse)) {
@@ -1553,6 +1565,34 @@ export default {
       this.settingsTick++
       // 重新应用自动出勤规则
       this.applyAutoAttendanceRules(this.state.boardData)
+      // 云端配置由「未完成」变为「已完成」（首次配置成功）：补加载首启时被拦截的部分
+      this.resumeAfterCloudSetupIfReady()
+    },
+
+    // 检测「待配置 → 已配置」的跃迁；平时（未配置或本就已配置）什么都不做
+    resumeAfterCloudSetupIfReady() {
+      if (!this._cloudSetupPending || needsCloudSetup()) return
+      this._cloudSetupPending = false
+      this.resumeAfterCloudSetup()
+    },
+
+    // 云端配置完成后补加载（对应 initializeData 中因待配置而跳过的部分）
+    async resumeAfterCloudSetup() {
+      try {
+        // 配置完成前 StudentNameManager 未渲染（v-if 拦截），此时才真正挂上
+        this.$nextTick(() => {
+          this.bindStudentNameManager(this.$refs.studentNameManager)
+        })
+        this.setupRealtimeChannel()
+        await Promise.all([
+          this.downloadData(),
+          this.loadConfig(),
+          this.loadPersistentNotifications(),
+        ])
+        this.loadExamDataInBackground()
+      } catch (e) {
+        console.warn('云端配置完成后加载数据失败:', e)
+      }
     },
 
     async handleDateSelect(newDate) {

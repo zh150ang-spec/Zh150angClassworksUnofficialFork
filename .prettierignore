@@ -16,6 +16,8 @@ apps/web/public/uaf/**
 apps/web/public/pwa/**
 # prebuild 自动生成（scripts/generate-sound-list.js），非手写源码
 apps/web/src/utils/soundList.js
+# 自动生成的 MDI 图标子集 CSS（apps/web/scripts/build-mdi-subset.py，内含 base64 字体）
+apps/web/src/styles/mdi-subset.css
 pnpm-workspace.yaml
 
 # 注意：Prettier 3 默认同时读取 .gitignore 与 .prettierignore（--ignore-path 默认值为两者）。

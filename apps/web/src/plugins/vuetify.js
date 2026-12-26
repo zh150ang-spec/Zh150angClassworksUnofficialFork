@@ -11,7 +11,9 @@
  */
 
 // Styles
-import '@mdi/font/css/materialdesignicons.css'
+// 图标字体走按需生成的子集（内联 woff2，仅含实际用到的图标），不再引入 @mdi/font 全量 webfont（约 395 KB）。
+// 新增图标后需重新生成：python apps/web/scripts/build-mdi-subset.py（守卫测试见 utils/mdiSubset.test.js）
+import '@/styles/mdi-subset.css'
 import 'vuetify/styles'
 
 // Composables

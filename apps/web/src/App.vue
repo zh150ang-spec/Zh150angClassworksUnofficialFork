@@ -39,6 +39,7 @@
 import { onMounted, onUnmounted, ref } from 'vue'
 import { useTheme } from 'vuetify'
 import { getSetting, watchSettings } from '@/utils/settings'
+import { needsCloudSetup } from '@/utils/cloudConfig'
 import { getEffectiveServerUrl } from '@/utils/serverRotation'
 import { networkStatus } from '@/utils/networkStatus'
 import RateLimitModal from '@/components/system/RateLimitModal.vue'
@@ -68,6 +69,8 @@ function loadBgSettings() {
 function getHeartbeatUrl() {
   const provider = getSetting('server.provider')
   if (provider === 'local' || provider === 'kv-local') return null
+  // 云端模式尚未配置凭据：不要向上游（默认服务器）发心跳，配置完成后再启动
+  if (needsCloudSetup()) return null
 
   let baseUrl
   if (provider === 'classworkscloud' || provider === 'dual-cloud') {

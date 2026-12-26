@@ -1,5 +1,6 @@
 import { ref, onBeforeUnmount } from 'vue'
 import { getSetting } from '@/utils/settings'
+import { needsCloudSetup } from '@/utils/cloudConfig'
 
 /**
  * 自动刷新调度 composable
@@ -45,6 +46,8 @@ export function useAutoRefresh() {
     }
     if (autoRefresh) {
       refreshInterval.value = setInterval(async () => {
+        // 云端尚未配置完成时不发请求；配置完成后 updateSettings 会重新调用 setupAutoRefresh
+        if (needsCloudSetup()) return
         if (!ctx.shouldSkipRefresh()) {
           // L1：downloadData 只读本地缓存，必须先把远端的版本变化拉下来。
           // refreshData 不存在时退化为纯本地读取（不影响纯本地模式）。

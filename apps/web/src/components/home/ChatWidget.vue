@@ -45,7 +45,9 @@
           <v-icon :icon="ICON.FORMAT_LIST" start />
           事件
         </v-btn>
-        <v-tooltip location="top">
+        <!-- 面板用 v-show 隐藏时 v-tooltip 仍会挂载到 body；未激活的空 role="tooltip" 节点没有可访问名称。
+             仅在面板可见时才挂载，避免首屏留下空的无障碍树节点。 -->
+        <v-tooltip v-if="visible" location="top">
           <template #activator="{ props }">
             <v-chip
               :color="connected ? 'success' : 'grey'"

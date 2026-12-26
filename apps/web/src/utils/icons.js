@@ -94,7 +94,8 @@ export const ICON = {
   LOCK_OUTLINE: 'mdi-lock-outline',
   LOCK_ALERT: 'mdi-lock-alert',
   IDENTIFIER: 'mdi-identifier',
-  UUID: 'mdi-uuid',
+  // MDI 7.x 没有 mdi-uuid，用 identifier 表示 UUID / 命名空间标识
+  UUID: 'mdi-identifier',
 
   // ============ 通信 ============
   CHAT: 'mdi-chat',
@@ -134,7 +135,8 @@ export const ICON = {
   TIMER_SAND: 'mdi-timer-sand',
   PROGRESS_CLOCK: 'mdi-progress-clock',
   ALARM: 'mdi-alarm',
-  HOURGLASS: 'mdi-hourglass',
+  // MDI 7.x 没有 mdi-hourglass，沙漏图标为 timer-sand
+  HOURGLASS: 'mdi-timer-sand',
   UPDATE: 'mdi-update',
   HISTORY: 'mdi-history',
 
