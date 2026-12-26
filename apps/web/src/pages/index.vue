@@ -490,6 +490,9 @@ export default {
         textarea: '',
         dateString: '',
         synced: false,
+        // 仅表示"用户改动尚未保存"；不能用 synced===false 代替，
+        // 因为首次加载空日期/加载失败时 synced 也是 false，会误拦截 SW 更新。
+        unsaved: false,
         attendDialogVisible: false,
         contentStyle: { 'font-size': `${getSetting('font.size')}px` },
         uploadLoading: false,
@@ -873,7 +876,7 @@ export default {
     })
     // 登记"是否有未保存内容"：SW 更新（会刷新页面）前据此拒绝打断用户
     this.unregisterUnsavedCheck = registerUnsavedCheck(
-      () => this.state.synced === false || this.loading.upload === true,
+      () => this.state.unsaved === true || this.loading.upload === true,
     )
 
     try {
@@ -883,6 +886,7 @@ export default {
         getBoardData: () => this.state.boardData,
         setSynced: (v) => {
           this.state.synced = v
+          if (v === false) this.state.unsaved = true
         },
         trySave: (f) => this.trySave(f),
         showMessage: (type, title, content) => this.$message[type](title, content),
@@ -1253,6 +1257,7 @@ export default {
           }
           this.applyAutoAttendanceRules(this.state.boardData)
           this.state.synced = true
+          this.state.unsaved = false
           this.state.showNoDataMessage = false
         }
       } catch (error) {
@@ -1314,7 +1319,7 @@ export default {
         // 如果内容为空且是自定义卡片，则删除该卡片
         if (!content && this.currentEditSubject.startsWith('custom-')) {
           delete this.state.boardData.homework[this.currentEditSubject]
-          this.state.synced = false
+          this.markUnsaved()
           if (this.autoSave) {
             await this.trySave(true)
           }
@@ -1331,7 +1336,7 @@ export default {
           }
         }
 
-        this.state.synced = false
+        this.markUnsaved()
 
         if (this.autoSave) {
           await this.trySave(true)
@@ -1339,6 +1344,11 @@ export default {
       }
 
       this.state.dialogVisible = false
+    },
+
+    markUnsaved() {
+      this.state.synced = false
+      this.state.unsaved = true
     },
 
     async uploadData() {
@@ -1355,6 +1365,7 @@ export default {
         }
 
         this.state.synced = true
+        this.state.unsaved = false
         this.$message.success('保存成功', response.message || '数据已保存')
       } finally {
         this.loading.upload = false
@@ -1463,7 +1474,7 @@ export default {
         }
       }
 
-      this.state.synced = false
+      this.markUnsaved()
 
       if (this.autoSave) {
         await this.trySave(true)
@@ -1587,7 +1598,7 @@ export default {
         content: '这是一个测试卡片\n可以用来测试布局',
         type: 'custom',
       }
-      this.state.synced = false
+      this.markUnsaved()
     },
 
     openUafTransfer(mode) {
@@ -1613,7 +1624,7 @@ export default {
     },
 
     handleAttendanceChange() {
-      this.state.synced = false
+      this.markUnsaved()
     },
 
     async handleAttendanceDialogClose(newValue) {
@@ -1889,7 +1900,7 @@ export default {
 
         // 直接替换作业数据
         this.state.boardData.homework = newHomework
-        this.state.synced = false
+        this.markUnsaved()
 
         // 4. 保存到今天
         await this.uploadData()

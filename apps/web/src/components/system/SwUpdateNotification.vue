@@ -2,7 +2,7 @@
   <v-snackbar
     v-model="showUpdateBanner"
     :timeout="-1"
-    color="info"
+    :color="blocked ? 'warning' : 'info'"
     location="top right"
     class="elevation-5"
     rounded="lg"
@@ -11,7 +11,9 @@
       <v-icon class="mr-3" :icon="ICON.UPDATE" />
       <div>
         <div class="font-weight-bold">发现新版本</div>
-        <div class="text-body-small">{{ bannerHint }}</div>
+        <div class="text-body-small" :class="{ 'font-weight-medium': blocked }">
+          {{ bannerHint }}
+        </div>
       </div>
     </div>
     <template #actions>
@@ -30,6 +32,7 @@ import { hasUnsavedWork } from '@/utils/updateGate'
 
 const showUpdateBanner = ref(false)
 const isUpdating = ref(false)
+const blocked = ref(false)
 const bannerHint = ref('点击更新按钮以使用最新版本')
 let registration = null
 let refreshing = false
@@ -48,7 +51,8 @@ const refreshNow = () => {
 
 const markUpdateAvailable = (worker) => {
   if (!worker) return
-  bannerHint.value = hasUnsavedWork()
+  blocked.value = hasUnsavedWork()
+  bannerHint.value = blocked.value
     ? '有未保存的内容，请先保存后再更新'
     : '点击更新按钮以使用最新版本'
   showUpdateBanner.value = true
@@ -56,10 +60,12 @@ const markUpdateAvailable = (worker) => {
 
 const updateServiceWorker = async () => {
   if (hasUnsavedWork()) {
+    blocked.value = true
     bannerHint.value = '有未保存的内容，请先保存后再更新'
     return
   }
 
+  blocked.value = false
   isUpdating.value = true
   reloadApproved = true
 
