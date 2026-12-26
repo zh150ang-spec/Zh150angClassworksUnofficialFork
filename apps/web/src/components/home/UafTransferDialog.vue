@@ -258,6 +258,7 @@
 <script setup>
 import { computed, onUnmounted, ref, watch } from 'vue'
 import { useDisplay } from 'vuetify'
+import { ICON } from '@/utils/icons'
 import dataProvider from '@/utils/dataProvider'
 import { debounce } from '@/utils/debounce'
 import {

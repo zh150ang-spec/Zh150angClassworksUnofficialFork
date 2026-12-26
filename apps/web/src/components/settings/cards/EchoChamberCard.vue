@@ -17,6 +17,7 @@
 
 <script>
 import quotes from '@/data/echoChamber.json'
+import { ICON } from '@/utils/icons'
 
 // typewriter-effect 按需动态加载
 let TypewriterClass = null
