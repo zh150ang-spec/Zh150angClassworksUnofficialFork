@@ -9,6 +9,7 @@ WORKDIR /app
 FROM base AS build
 
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
+COPY patches/ patches/
 COPY apps/server/package.json apps/server/
 COPY packages/shared/package.json packages/shared/
 
