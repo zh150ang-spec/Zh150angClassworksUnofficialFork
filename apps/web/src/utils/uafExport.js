@@ -276,8 +276,15 @@ export async function executeImportPlan(plan, saveBoardData) {
   return { imported, skipped, savedDates, failedDates }
 }
 
-async function fetchFont(base, filename) {
-  const response = await fetch(new URL(`${base}uaf/${filename}`, window.location.origin))
+// 静态资源在 public/uaf 下，需相对当前页面解析；不能以 origin 为基准，
+// 否则子路径部署（如 GitHub Pages 项目页）会请求到域名根目录的 /uaf/* 而 404。
+function resolveUafAssetUrl(filename) {
+  const base = import.meta.env.BASE_URL || '/'
+  return new URL(`${base}uaf/${filename}`, window.location.href)
+}
+
+async function fetchFont(filename) {
+  const response = await fetch(resolveUafAssetUrl(filename))
   if (!response.ok) throw new Error(`加载字体 ${filename} 失败：${response.status}`)
   return response.arrayBuffer()
 }
@@ -287,13 +294,12 @@ export async function buildUafPdfBytes(assignments) {
   const issues = assignments.flatMap((assignment) => validateUafAssignment(assignment))
   if (issues.length) throw new UafExportValidationError(issues)
   const { createUafPdf } = await loadBrowserUaf()
-  const base = import.meta.env.BASE_URL || '/'
   const [fontBytes, fontLightBytes, fontBoldBytes] = await Promise.all([
-    fetchFont(base, 'HarmonyOS_Sans_SC_Regular.ttf'),
-    fetchFont(base, 'HarmonyOS_Sans_SC_Light.ttf'),
-    fetchFont(base, 'HarmonyOS_Sans_SC_Bold.ttf'),
+    fetchFont('HarmonyOS_Sans_SC_Regular.ttf'),
+    fetchFont('HarmonyOS_Sans_SC_Light.ttf'),
+    fetchFont('HarmonyOS_Sans_SC_Bold.ttf'),
   ])
-  const wasmUrl = new URL(`${base}uaf/hb-subset.wasm`, window.location.origin)
+  const wasmUrl = resolveUafAssetUrl('hb-subset.wasm')
   return createUafPdf(assignments, {
     fontBytes,
     fontLightBytes,
