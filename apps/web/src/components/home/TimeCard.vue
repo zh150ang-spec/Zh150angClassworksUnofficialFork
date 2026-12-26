@@ -855,12 +855,12 @@ export default {
 }
 
 .time-display {
-  font-family: 'JetBrains Mono', 'Fira Code', 'Cascadia Code', Consolas, monospace;
+  font-family: var(--font-mono);
   white-space: nowrap;
 }
 
 .seconds-text {
-  font-family: 'JetBrains Mono', 'Fira Code', 'Cascadia Code', Consolas, monospace;
+  font-family: var(--font-mono);
 }
 
 .date-line {
@@ -1011,7 +1011,7 @@ export default {
 
 .stopwatch-laps-table {
   background: transparent !important;
-  font-family: 'JetBrains Mono', 'Fira Code', 'Cascadia Code', Consolas, monospace;
+  font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
 }
 </style>

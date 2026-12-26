@@ -1305,7 +1305,7 @@ Now please generate the exam configuration based on the above rules:`
 }
 
 .ai-prompt-text {
-  font-family: 'JetBrains Mono', 'Fira Code', 'Cascadia Code', Consolas, monospace;
+  font-family: var(--font-mono);
   font-size: 13px;
   line-height: 1.6;
   white-space: pre-wrap;
@@ -1314,7 +1314,7 @@ Now please generate the exam configuration based on the above rules:`
 }
 
 .ai-example-json {
-  font-family: 'JetBrains Mono', 'Fira Code', 'Cascadia Code', Consolas, monospace;
+  font-family: var(--font-mono);
   font-size: 12px;
   line-height: 1.5;
   white-space: pre;

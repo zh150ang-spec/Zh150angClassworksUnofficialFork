@@ -15,6 +15,15 @@
    ═══════════════════════════════════════════════════════════ */
 
 :root {
+  /* ── Font stacks (system fonts only, no webfont download) ── */
+  --font-sans:
+    system-ui, -apple-system, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei',
+    'Noto Sans SC', sans-serif;
+  --font-mono:
+    ui-monospace, 'SFMono-Regular', 'Cascadia Mono', 'Cascadia Code', Consolas, 'Liberation Mono',
+    monospace;
+  --font-serif: 'Songti SC', 'STSong', 'Source Han Serif SC', SimSun, Georgia, serif;
+
   /* ── Text Color Hierarchy ───────────────────────────────── */
   /* Semantic text levels based on on-surface opacity.
      Vuetify built-in: text-high-emphasis(87%), text-medium-emphasis(60%),

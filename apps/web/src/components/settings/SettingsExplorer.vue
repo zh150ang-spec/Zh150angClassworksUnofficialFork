@@ -223,7 +223,7 @@ export default {
   padding: 0.75rem;
   border-radius: 0.5rem;
   overflow-x: auto;
-  font-family: 'JetBrains Mono', 'Fira Code', 'Cascadia Code', Consolas, monospace;
+  font-family: var(--font-mono);
   white-space: pre-wrap;
   max-height: 300px;
   overflow-y: auto;

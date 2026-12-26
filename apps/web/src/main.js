@@ -4,13 +4,6 @@
  * 精简启动流水线：快速挂载 Vue app，重型依赖（Sentry/Clarity）异步加载
  */
 
-// 字体（DM Sans + JetBrains Mono）
-import '@fontsource/dm-sans/400.css'
-import '@fontsource/dm-sans/500.css'
-import '@fontsource/dm-sans/600.css'
-import '@fontsource/dm-sans/700.css'
-import '@fontsource/jetbrains-mono/400.css'
-
 // 核心插件（Vuetify / Router / Pinia）
 import { registerPlugins } from '@/plugins'
 

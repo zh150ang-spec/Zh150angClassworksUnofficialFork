@@ -8,14 +8,12 @@ pre,
 code,
 .v-code,
 .monospace {
-  font-family: 'JetBrains Mono', 'Fira Code', 'Cascadia Code', Consolas, monospace !important;
+  font-family: var(--font-mono) !important;
 }
 
 /* ── Serif font (for HitokotoCard & poetic content) ─────────── */
 .serif-font {
-  font-family:
-    'Noto Serif SC', 'Songti SC', 'Source Han Serif SC', 'Hiragino Sans GB', SimSun, system-ui,
-    serif;
+  font-family: var(--font-serif);
 }
 
 /* ── Text rendering & smooth scroll ────────────────────────── */

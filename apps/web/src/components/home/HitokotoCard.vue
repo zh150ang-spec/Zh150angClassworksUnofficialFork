@@ -247,13 +247,9 @@ export default {
   cursor: pointer;
 }
 .serif-font {
-  font-family:
-    'Noto Serif SC', 'Songti SC', 'Source Han Serif SC', 'Hiragino Sans GB', SimSun, system-ui,
-    serif;
+  font-family: var(--font-serif);
 }
 .author-font {
-  font-family:
-    'Noto Serif SC', 'Songti SC', 'Source Han Serif SC', 'Hiragino Sans GB', SimSun, system-ui,
-    serif;
+  font-family: var(--font-serif);
 }
 </style>

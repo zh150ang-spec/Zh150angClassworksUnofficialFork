@@ -1851,7 +1851,7 @@ export default {
 
 .json-preview {
   border-radius: 0.75rem;
-  font-family: 'JetBrains Mono', 'Fira Code', 'Cascadia Code', Consolas, monospace;
+  font-family: var(--font-mono);
   font-size: 13px;
   line-height: 1.5;
   max-height: 400px;

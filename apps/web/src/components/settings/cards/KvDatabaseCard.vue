@@ -1204,7 +1204,7 @@ export default {
 
 <style scoped>
 .font-monospace {
-  font-family: 'JetBrains Mono', 'Fira Code', 'Cascadia Code', Consolas, monospace;
+  font-family: var(--font-mono);
 }
 
 code {

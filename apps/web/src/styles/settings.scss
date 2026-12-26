@@ -33,9 +33,27 @@
   $list-item-border-radius: 19.2px,
   $list-item-rounded-border-radius: 19.2px,
 
-  // ── Typography (DM Sans) ─────────────────────────────────
-  $body-font-family: ('DM Sans', ui-sans-serif, sans-serif, system-ui),
-  $heading-font-family: ('DM Sans', ui-sans-serif, sans-serif, system-ui),
+  // ── Typography (system sans stack, no webfont) ───────────
+  $body-font-family: (
+      system-ui,
+      -apple-system,
+      'Segoe UI',
+      'PingFang SC',
+      'Hiragino Sans GB',
+      'Microsoft YaHei',
+      'Noto Sans SC',
+      sans-serif
+    ),
+  $heading-font-family: (
+    system-ui,
+    -apple-system,
+    'Segoe UI',
+    'PingFang SC',
+    'Hiragino Sans GB',
+    'Microsoft YaHei',
+    'Noto Sans SC',
+    sans-serif
+  ),
 
   // 15 个 preset 的字重/行高/字距（字号沿用 Vuetify 默认）
   $typography: (

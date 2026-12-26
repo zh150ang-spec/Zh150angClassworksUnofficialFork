@@ -661,7 +661,7 @@ const applyTokenAndClose = () => {
   background: var(--color-fill);
   padding: 2px 6px;
   border-radius: 0.5rem;
-  font-family: 'JetBrains Mono', 'Fira Code', 'Cascadia Code', Consolas, monospace;
+  font-family: var(--font-mono);
 }
 
 /* 渐进式注册页面样式 */
@@ -681,7 +681,7 @@ const applyTokenAndClose = () => {
   background: var(--color-fill);
   padding: 2px 6px;
   border-radius: 0.5rem;
-  font-family: 'JetBrains Mono', 'Fira Code', 'Cascadia Code', Consolas, monospace;
+  font-family: var(--font-mono);
   font-size: 0.875rem;
 }
 </style>

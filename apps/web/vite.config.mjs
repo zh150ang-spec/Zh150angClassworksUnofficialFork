@@ -1,7 +1,6 @@
 // Plugins
 import AutoImport from 'unplugin-auto-import/vite'
 import Components from 'unplugin-vue-components/vite'
-import Fonts from 'unplugin-fonts/vite'
 import Layouts from 'vite-plugin-vue-layouts-next'
 import Vue from '@vitejs/plugin-vue'
 import VueRouter from 'vue-router/vite'
@@ -247,20 +246,6 @@ export default defineConfig(({ mode }) => ({
       directoryAsNamespace: false,
       globs: ['src/components/**/[A-Z]*.vue'],
       exclude: [/pages\/index\.vue$/],
-    }),
-    Fonts({
-      preload: true,
-      display: 'swap',
-      google: {
-        preconnect: true,
-        families: [
-          {
-            name: 'Noto Serif SC',
-            styles: 'wght@300;400;500;600;700',
-            defer: true,
-          },
-        ],
-      },
     }),
     AutoImport({
       imports: ['vue', 'vue-router'],
