@@ -373,6 +373,7 @@ import { getSettingDisplayName, formatSettingValue } from '@/utils/settingsDispl
 import { formatDateYYYYMMDD, formatDateDisplay8Char, ensureDate } from '@/utils/dateUtils'
 import { getUrlParam } from '@/utils/urlParams'
 import { needsCloudSetup } from '@/utils/cloudConfig'
+import { preconnectCloudServer } from '@/utils/preconnect'
 import { decodeConfigFromBase64Url } from '@/utils/urlConfigCodec'
 import { kvServerProvider } from '@/utils/providers/kvServerProvider'
 import { useDisplay } from 'vuetify'
@@ -913,6 +914,8 @@ export default {
       })
 
       this.updateBackendUrl()
+      // 本站从设置页返回、或 main.js 之后配置发生变化时补一次预热（已预热的 origin 会跳过）
+      preconnectCloudServer()
       await this.initializeData()
       this.dataReady = true
       this.setupAutoRefresh()
@@ -1557,6 +1560,8 @@ export default {
       this.state.contentStyle = { 'font-size': `${this.state.fontSize}px` }
       this.setupAutoRefresh()
       this.updateBackendUrl()
+      // 首次配置完成 / 切换服务器：预热新的 KV 源站（已预热过的 origin 自动跳过；未配置/本地模式不动作）
+      preconnectCloudServer()
       // 设置更新时尝试刷新设备名称（例如 Token 或域名变更）
       this.loadDeviceInfo()
       // 重新加载令牌信息（Token 可能已变更）

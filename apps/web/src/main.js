@@ -20,6 +20,12 @@ import { watchSettings } from '@/utils/settings'
 import BackgroundSyncService from '@/utils/backgroundSync'
 import { ensureMigrated } from '@/data/syncDb'
 import { installSyncNotifier } from '@/sync/syncNotifier'
+import { preconnectCloudServer } from '@/utils/preconnect'
+
+// 尽早预热已配置的云端 KV 源站：此时 Sentry 异步 chunk 尚未拉完、Vue 还没挂载，
+// 握手与启动阶段重叠；等首页 mounted 后第一批数据 / 通知请求发出时连接已经热了。
+// 未配置（首次启动）或本地模式会直接跳过，不会触碰上游。
+preconnectCloudServer()
 
 // 旧库（ClassworksDB）→ 新库（ClassworksSyncDB）的一次性只读导入。
 // 读路径也会 await 同一个 promise，这里提前触发只是让导入更早开始。
