@@ -152,7 +152,10 @@ export default defineConfig(({ mode }) => ({
         background_color: '#212121',
         dir: 'ltr',
         display: 'standalone',
-        display_override: ['window-controls-overlay', 'standalone', 'minimal-ui', 'fullscreen'],
+        // 不启用 window-controls-overlay：它会把页面铺进 Windows 标题栏区域，
+        // 而应用没有实现 env(titlebar-area-*) 布局与拖拽区，导致顶栏被系统按钮
+        // 遮挡且窗口无法拖动。改回标准 standalone，保留系统标题栏。
+        display_override: ['standalone', 'minimal-ui', 'fullscreen'],
         start_url: './',
         scope: './',
         orientation: 'any',
