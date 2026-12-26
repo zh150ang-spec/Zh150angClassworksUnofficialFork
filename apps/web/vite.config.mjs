@@ -191,7 +191,8 @@ export default defineConfig(({ mode }) => ({
         ],
         protocol_handlers: [
           {
-            protocol: 'cs',
+            // 自定义协议必须带 web+ 前缀，否则浏览器会忽略该条目并报 scheme 不在白名单
+            protocol: 'web+cs',
             url: './?protocol=%s',
           },
         ],
